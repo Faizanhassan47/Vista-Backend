@@ -24,7 +24,7 @@ def utcnow_naive():
 
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
-RADIOLOGY_ONLY_CODES = {"NEUROMRI_SLICE_CLASSIFICATION", "TOTALSEGMENTATOR"}
+RADIOLOGY_ONLY_CODES = {"NEUROMRI_SLICE_CLASSIFICATION", "TOTALSEGMENTATOR", "XRAY_CHEST_ANALYSIS"}
 VALID_WORKSPACES = {"pathology", "radiology"}
 
 
@@ -47,10 +47,10 @@ class AISubscriptionService:
         except (TypeError, ValueError, json.JSONDecodeError):
             workspaces = []
         workspaces = [item for item in workspaces if item in VALID_WORKSPACES]
-        if workspaces:
-            return workspaces
         if feature_code in RADIOLOGY_ONLY_CODES:
             return ["radiology"]
+        if workspaces:
+            return workspaces
         return ["pathology"]
 
     def expire_due_subscriptions(self, db=None):

@@ -6,9 +6,10 @@ from io import BytesIO
 import numpy as np
 import nibabel as nib
 
+import pydicom
 from pydicom.dataset import Dataset
 
-from services.radiology_frames import _apply_modality_values, _downsample, _mask_png_from_values, dicom_intensity_mask_png, dicom_thumbnail_jpeg, hu_mask_png, nifti_calibration, nifti_plane_counts, nifti_threshold_png, nifti_volume_bytes, render_dicom_frame, render_nifti_slice
+from services.radiology_frames import _apply_modality_values, _downsample, _mask_png_from_values, calibrated_ct_pixels, dicom_intensity_mask_png, dicom_thumbnail_jpeg, dicom_volume_bytes, hu_mask_png, nifti_calibration, nifti_plane_counts, nifti_threshold_png, nifti_volume_bytes, render_dicom_frame, render_nifti_slice, threshold_grayscale
 
 SAMPLE = Path(__file__).resolve().parents[1] / ".venv" / "Lib" / "site-packages" / "pydicom" / "data" / "test_files" / "693_J2KI.dcm"
 CT_SMALL = Path(__file__).resolve().parents[1] / ".venv" / "Lib" / "site-packages" / "pydicom" / "data" / "test_files" / "CT_small.dcm"
@@ -44,6 +45,46 @@ def test_dicom_intensity_mask_matches_hu_for_ct():
     air_i, air_i_stats = dicom_intensity_mask_png(SAMPLE, -1000, -500)
     assert air_i == air_hu
     assert air_i_stats["matching_pixels"] == air_hu_stats["matching_pixels"]
+
+
+def test_auto_threshold_window_keeps_selected_hu_visible():
+    """Membership stays on HU. Auto display must not use the soft-tissue window."""
+    import pydicom
+    from services.radiology_frames import calibrated_ct_pixels
+    path = Path(__file__).resolve().parents[1] / ".venv" / "Lib" / "site-packages" / "pydicom" / "data" / "test_files" / "CT_small.dcm"
+    hu = calibrated_ct_pixels(pydicom.dcmread(str(path)))
+    ranges = {
+        "lung": (-950, -600),
+        "fat": (-150, -50),
+        "soft": (30, 70),
+        "bone": (300, 1500),
+    }
+    for name, (low, high) in ranges.items():
+        selected = np.isfinite(hu) & (hu >= low) & (hu <= high)
+        crushed = threshold_grayscale(hu, low, high, 40, 400)
+        auto = threshold_grayscale(hu, low, high, None, None)
+        assert int(selected.sum()) == int((auto > 0).sum())
+        if selected.any():
+            assert int((auto[selected] > 0).sum()) == int(selected.sum())
+            assert len(np.unique(auto[selected])) > 1 or (high - low) < 2
+            if name in {"lung", "bone"}:
+                assert int((crushed[selected] > 0).sum()) != int(selected.sum()) or name == "bone" and crushed[selected].min() == 255
+
+
+def test_ct_hu_mapping_and_grayscale_threshold():
+    dataset = Dataset()
+    dataset.RescaleSlope = 1
+    dataset.RescaleIntercept = -1024
+    stored = np.array([[74, 424, 1024], [1324, 2024, 2025]], dtype=np.int16)
+    values = _apply_modality_values(dataset, stored)
+    assert values.tolist() == [[-950, -600, 0], [300, 1000, 1001]]
+    display = threshold_grayscale(values, 300, 1000, 650, 2000)
+    assert display[0, 0] == 0
+    assert display[0, 2] == 0
+    assert display[1, 2] == 0
+    assert display[1, 0] > 0
+    assert display[1, 1] > display[1, 0]
+    assert len(set(display.ravel().tolist())) > 2
 
 
 def test_rescale_is_applied_once_and_bounds_are_inclusive():

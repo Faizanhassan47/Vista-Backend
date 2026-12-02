@@ -784,18 +784,18 @@ def create_cases_router(
         }
 
     @router.get("/api/slides/{slide_id}/radiology/frame", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
-    def radiology_frame(slide_id: int, index: int = Query(0, ge=0), plane: str = Query("axial"), center: float | None = None, width: float | None = None, current_user: dict = Depends(get_current_user)):
+    def radiology_frame(slide_id: int, index: int = Query(0, ge=0), plane: str = Query("axial"), center: float | None = None, width: float | None = None, min_value: float | None = None, max_value: float | None = None, display_center: float | None = None, display_width: float | None = None, current_user: dict = Depends(get_current_user)):
         slide, metadata = _radiology_record(slide_id, current_user)
         path = stored_path_fn(slide["filename"])
         try:
             if slide["file_type"] == "nifti":
-                payload, _count = render_nifti_slice(path if path.is_file() else next(path.parent.glob("*.nii*")), plane, index, center, width)
+                payload, _count = render_nifti_slice(path if path.is_file() else next(path.parent.glob("*.nii*")), plane, index, center, width, min_value, max_value, display_center, display_width)
             else:
                 ordered = [Path(item["path"]) for item in metadata.get("instances") or [] if item.get("path")]
                 instances = ordered or sorted(item for item in path.parent.iterdir() if item.is_file())
                 if index >= len(instances):
                     raise HTTPException(400, "Slice index is outside this series")
-                payload = render_dicom_frame(instances[index], center, width)
+                payload = render_dicom_frame(instances[index], center, width, min_value, max_value, display_center, display_width)
         except ImageValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
         return Response(payload, media_type="image/png")
