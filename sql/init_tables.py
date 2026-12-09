@@ -151,6 +151,7 @@ def init_db(connect_fn):
             "file_size": "INT",
             "status": "TEXT NOT NULL DEFAULT 'New'",
             "reviewer": "TEXT NOT NULL DEFAULT ''",
+            "created_by": "VARCHAR(255) NOT NULL CONSTRAINT DF_cases_created_by DEFAULT ('')",
         }.items():
             if name not in case_columns:
                 db.execute(f"ALTER TABLE cases ADD {name} {definition}")
