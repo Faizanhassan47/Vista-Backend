@@ -28,7 +28,6 @@ from routes.reports_api import create_reports_router
 from routes.grandqc_api import create_grandqc_router
 from routes.dip_api import create_dip_router
 from routes.ai_evidence_api import create_ai_evidence_router
-from routes.ai_fusion_api import create_ai_fusion_router
 from routes.neuromri_api import create_neuromri_router
 from routes.totalsegmentator_api import create_totalsegmentator_router
 from routes.xray_api import create_xray_router
@@ -39,7 +38,6 @@ from services.job_queue import init_job_queue_schema
 from services.kongnet_engine import init_kongnet_schema
 from services.grandqc_repository import init_grandqc_schema
 from services.ai_evidence_service import init_ai_evidence_schema
-from services.ai_fusion_service import init_ai_fusion_schema
 from services.neuromri_engine import init_neuromri_catalog
 from services.totalsegmentator_service import init_totalsegmentator_catalog
 from services.xray_engine import init_xray_catalog
@@ -58,7 +56,6 @@ __all__ = [
     "create_reports_router",
     "create_grandqc_router",
     "create_ai_evidence_router",
-    "create_ai_fusion_router",
 ]
 
 
@@ -91,13 +88,6 @@ def init_all_schemas(connect_fn):
     except Exception:
         logger.exception(
             "AI Evidence Map schema initialization failed"
-        )
-
-    try:
-        init_ai_fusion_schema(connect_fn)
-    except Exception:
-        logger.exception(
-            "AI Fusion schema initialization failed"
         )
 
     try:
@@ -315,18 +305,6 @@ def create_api_router(
                 stored_path_func=stored_path_fn,
                 require_assigned_case_func=require_assigned_case_fn,
                 audit_func=audit_fn,
-            )
-        )
-
-        # AI Fusion v1 (Phase 2)
-        master_router.include_router(
-            create_ai_fusion_router(
-                connect_func=connect_fn,
-                require_roles_func=require_roles_fn,
-                get_current_user_func=get_current_user_fn,
-                get_slide_func=get_slide_fn,
-                get_case_func=get_case_fn,
-                require_assigned_case_func=require_assigned_case_fn,
             )
         )
 

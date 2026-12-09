@@ -79,13 +79,14 @@ def init_db(connect_fn):
         db.execute("""
             UPDATE ai_features
             SET catalog_workspaces_json='[\"radiology\"]'
-            WHERE feature_code IN ('NEUROMRI_SLICE_CLASSIFICATION','TOTALSEGMENTATOR')
-              AND (catalog_workspaces_json IS NULL OR LTRIM(RTRIM(catalog_workspaces_json))='')
+            WHERE feature_code IN ('NEUROMRI_SLICE_CLASSIFICATION','TOTALSEGMENTATOR','XRAY_CHEST_ANALYSIS')
+              AND (catalog_workspaces_json IS NULL OR LTRIM(RTRIM(catalog_workspaces_json))=''
+                   OR catalog_workspaces_json='[\"pathology\"]')
         """)
         db.execute("""
             UPDATE ai_features
             SET catalog_workspaces_json='[\"pathology\"]'
-            WHERE feature_code NOT IN ('NEUROMRI_SLICE_CLASSIFICATION','TOTALSEGMENTATOR')
+            WHERE feature_code NOT IN ('NEUROMRI_SLICE_CLASSIFICATION','TOTALSEGMENTATOR','XRAY_CHEST_ANALYSIS')
               AND (catalog_workspaces_json IS NULL OR LTRIM(RTRIM(catalog_workspaces_json))='')
         """)
         db.execute("""UPDATE ai_features SET is_implemented=1

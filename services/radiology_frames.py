@@ -17,6 +17,31 @@ def _png(values: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
+def threshold_display_window(low: float, high: float) -> tuple[float, float]:
+    """Map the selected interval onto gray 32–255 so the darkest selected sample stays visible."""
+    span = max(float(high) - float(low), 1.0)
+    # The selected interval occupies gray about 31–224, so the lowest selected HU is not black.
+    width = span / 0.76
+    center = float(low) + 0.38 * width
+    return center, width
+
+
+def threshold_grayscale(values: np.ndarray, low: float, high: float, center: float | None, width: float | None) -> np.ndarray:
+    """Keep calibrated samples inside the inclusive range and hide the rest.
+
+    Membership uses the calibrated scalars. Brightness uses `center` and `width`
+    when both are set, otherwise a window fitted to the selected interval.
+    Samples outside the range stay 0. The source array is not modified.
+    """
+    if low > high:
+        raise ImageValidationError("Maximum must be greater than or equal to minimum")
+    if center is None or width is None or width <= 0:
+        center, width = threshold_display_window(low, high)
+    display = _window(values, center, width)
+    selected = np.isfinite(values) & (values >= low) & (values <= high)
+    return np.where(selected, display, 0).astype(np.uint8)
+
+
 def _window(values: np.ndarray, center: float | None, width: float | None) -> np.ndarray:
     finite = values[np.isfinite(values)]
     if finite.size == 0:
@@ -41,7 +66,7 @@ def _first_number(value):
         return None
 
 
-def render_dicom_frame(path, center: float | None, width: float | None) -> bytes:
+def render_dicom_frame(path, center: float | None, width: float | None, min_value: float | None = None, max_value: float | None = None, display_center: float | None = None, display_width: float | None = None) -> bytes:
     import pydicom
     from pydicom.pixels import apply_modality_lut
 
@@ -60,9 +85,12 @@ def render_dicom_frame(path, center: float | None, width: float | None) -> bytes
     if center is None or width is None:
         center = center if center is not None else _first_number(getattr(dataset, "WindowCenter", None))
         width = width if width is not None else _first_number(getattr(dataset, "WindowWidth", None))
-    display = _window(pixels, center, width)
+    if min_value is not None and max_value is not None:
+        display = threshold_grayscale(pixels, min_value, max_value, display_center, display_width)
+    else:
+        display = _window(pixels, center, width)
     if str(getattr(dataset, "PhotometricInterpretation", "")).upper() == "MONOCHROME1":
-        display = 255 - display
+        display = np.where(display > 0, 255 - display, 0).astype(np.uint8)
     return _png(display)
 
 
@@ -299,7 +327,7 @@ def _match_spacing(values, row_spacing, col_spacing):
     return cv2.resize(values, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
-def render_nifti_slice(path, plane: str, index: int, center: float | None, width: float | None) -> tuple[bytes, int]:
+def render_nifti_slice(path, plane: str, index: int, center: float | None, width: float | None, min_value: float | None = None, max_value: float | None = None, display_center: float | None = None, display_width: float | None = None) -> tuple[bytes, int]:
     import nibabel as nib
     image = open_scalar_volume(path)
     codes, zooms = _nifti_geometry(image)
@@ -312,7 +340,11 @@ def render_nifti_slice(path, plane: str, index: int, center: float | None, width
     row_axis, col_axis = [part for part in range(3) if part != axis]
     data, row_spacing, col_spacing = _display_plane(data, codes[row_axis], codes[col_axis], zooms[row_axis], zooms[col_axis], plane)
     data = _match_spacing(data, row_spacing, col_spacing)
-    return _png(_window(data, center, width)), count
+    if min_value is not None and max_value is not None:
+        display = threshold_grayscale(data, min_value, max_value, display_center, display_width)
+    else:
+        display = _window(data, center, width)
+    return _png(display), count
 
 
 TRUSTED_HU_SOURCES = {"dicom_conversion_metadata", "verified_source_series", "vista_calibration_record"}
@@ -558,6 +590,7 @@ def dicom_volume_bytes(instances, quality: str = "preview") -> tuple[bytes, dict
             "dtype": "float32",
             "intensity_unit": intensity_unit,
             "spacing_note": f"in-plane from PixelSpacing; slice spacing from {spacing_source}",
+            **_volume_scalar_stats(values),
         },
     )
     _volume_cache_put(cache_key, payload)

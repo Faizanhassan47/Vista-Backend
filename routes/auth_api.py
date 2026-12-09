@@ -54,7 +54,7 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
         return user.get("role") == "Super Administrator" or is_protected_super_admin(user.get("username"))
 
     def allowed_managed_roles(user):
-        if is_super_admin(user):
+        if is_super_admin(user): 
             return set(ASSIGNABLE_USER_ROLES)
         return {"Laboratory Manager", "Pathologist"}
 

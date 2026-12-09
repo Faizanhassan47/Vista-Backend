@@ -10,3 +10,5 @@ testdata/
 storage/
 
 ai_models/kongnet/checkpoints/*.pth
+
+.tmp-hu/

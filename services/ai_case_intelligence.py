@@ -14,7 +14,6 @@ from services.ai_evidence_service import (
     _json_loads,
     list_verified_findings_for_case,
 )
-from services.ai_fusion_service import get_fusion_run
 
 
 def build_case_fusion_summary(connect_func, case_id: int) -> dict:
@@ -369,111 +368,4 @@ def build_verified_report_draft(
         "review_required": True,
         "selected_finding_ids": [int(f["id"]) for f in selected_findings],
         "selected_fusion_group_ids": [int(g["id"]) for g in selected_groups],
-    }
-
-
-def _group_signature(group: dict) -> frozenset:
-    members = group.get("members") or []
-    ids = []
-    for member in members:
-        eid = member.get("evidence_finding_id")
-        if eid is None:
-            eid = member.get("id")
-        if eid is not None:
-            ids.append(int(eid))
-    return frozenset(ids)
-
-
-def compare_fusion_runs(connect_func, run_a_id: int, run_b_id: int) -> dict:
-    """Compare two fusion runs on the same slide (append-only history)."""
-    run_a = get_fusion_run(connect_func, run_a_id)
-    run_b = get_fusion_run(connect_func, run_b_id)
-    if not run_a or not run_b:
-        raise LookupError("One or both fusion runs were not found")
-    if int(run_a["slide_id"]) != int(run_b["slide_id"]):
-        raise ValueError("Fusion run comparison requires both runs on the same slide")
-
-    groups_a = { _group_signature(g): g for g in (run_a.get("groups") or []) if _group_signature(g) }
-    groups_b = { _group_signature(g): g for g in (run_b.get("groups") or []) if _group_signature(g) }
-
-    shared = set(groups_a) & set(groups_b)
-    only_a = set(groups_a) - set(groups_b)
-    only_b = set(groups_b) - set(groups_a)
-
-    classification_changes = []
-    for sig in sorted(shared, key=lambda s: min(s) if s else 0):
-        ga, gb = groups_a[sig], groups_b[sig]
-        if ga.get("classification") != gb.get("classification"):
-            classification_changes.append({
-                "member_evidence_ids": sorted(sig),
-                "from_run_id": run_a_id,
-                "to_run_id": run_b_id,
-                "from_classification": ga.get("classification"),
-                "to_classification": gb.get("classification"),
-                "from_group_key": ga.get("group_key"),
-                "to_group_key": gb.get("group_key"),
-            })
-
-    # Review status deltas for shared members
-    review_changes = []
-    for sig in shared:
-        map_a = {
-            int(m.get("evidence_finding_id")): m
-            for m in (groups_a[sig].get("members") or [])
-            if m.get("evidence_finding_id") is not None
-        }
-        map_b = {
-            int(m.get("evidence_finding_id")): m
-            for m in (groups_b[sig].get("members") or [])
-            if m.get("evidence_finding_id") is not None
-        }
-        for eid in sorted(set(map_a) & set(map_b)):
-            sa = map_a[eid].get("review_status")
-            sb = map_b[eid].get("review_status")
-            if sa != sb:
-                review_changes.append({
-                    "evidence_finding_id": eid,
-                    "from_review_status": sa,
-                    "to_review_status": sb,
-                    "finding_type": map_b[eid].get("finding_type"),
-                    "label": map_b[eid].get("label"),
-                })
-
-    return {
-        "slide_id": int(run_a["slide_id"]),
-        "from_run": {
-            "id": run_a_id,
-            "created_at": run_a.get("created_at"),
-            "group_count": run_a.get("group_count"),
-            "summary": run_a.get("summary"),
-        },
-        "to_run": {
-            "id": run_b_id,
-            "created_at": run_b.get("created_at"),
-            "group_count": run_b.get("group_count"),
-            "summary": run_b.get("summary"),
-        },
-        "groups_removed": [
-            {
-                "member_evidence_ids": sorted(sig),
-                "classification": groups_a[sig].get("classification"),
-                "group_key": groups_a[sig].get("group_key"),
-            }
-            for sig in sorted(only_a, key=lambda s: min(s) if s else 0)
-        ],
-        "groups_added": [
-            {
-                "member_evidence_ids": sorted(sig),
-                "classification": groups_b[sig].get("classification"),
-                "group_key": groups_b[sig].get("group_key"),
-            }
-            for sig in sorted(only_b, key=lambda s: min(s) if s else 0)
-        ],
-        "classification_changes": classification_changes,
-        "review_status_changes": review_changes,
-        "unchanged_group_count": len(shared) - len(classification_changes),
-        "disclaimer": (
-            "Comparison is structural and review-status based. It does not score diagnostic improvement "
-            "and does not invent combined confidence."
-        ),
     }
