@@ -48,7 +48,11 @@ from services.radiology_frames import (
     nifti_volume_bytes,
     render_dicom_frame,
     render_nifti_slice,
+    _nifti_display_values,
+    calibrated_ct_pixels,
+    dicom_intensity_pixels,
 )
+from services.vessel_enhancement import cancel_job, frangi_2d, job_status, job_volume, sigma_range, start_volume_job
 from services.object_storage import delete_case_file, upload_case_file
 from services.slide_cache import (
     DeepZoomGenerator,
@@ -799,6 +803,139 @@ def create_cases_router(
         except ImageValidationError as exc:
             raise HTTPException(400, str(exc)) from exc
         return Response(payload, media_type="image/png")
+
+    @router.get("/api/slides/{slide_id}/radiology/vessel-preview", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def vessel_preview(
+        slide_id: int,
+        index: int = Query(0, ge=0),
+        plane: str = Query("axial"),
+        preset: str = Query("all"),
+        sigma_min: float = Query(1.0, gt=0, le=20),
+        sigma_max: float = Query(5.0, gt=0, le=20),
+        sigma_step: float = Query(1.0, gt=0, le=10),
+        alpha: float = Query(0.5, gt=0, le=5),
+        beta: float = Query(0.5, gt=0, le=5),
+        bright: bool = Query(True),
+        current_user: dict = Depends(get_current_user),
+    ):
+        """Frangi vesselness of the current slice. The source scan is not modified."""
+        import pydicom
+        slide, metadata = _radiology_record(slide_id, current_user)
+        path = stored_path_fn(slide["filename"])
+        try:
+            scales = sigma_range(preset, sigma_min, sigma_max, sigma_step)
+            if slide["file_type"] == "nifti":
+                source = path if path.is_file() else next(path.parent.glob("*.nii*"))
+                values, _count = _nifti_display_values(source, plane, index)
+            else:
+                ordered = [Path(item["path"]) for item in metadata.get("instances") or [] if item.get("path")]
+                instances = ordered or sorted(item for item in path.parent.iterdir() if item.is_file())
+                if index >= len(instances):
+                    raise HTTPException(400, "Slice index is outside this series")
+                dataset = pydicom.dcmread(str(instances[index]), force=True)
+                try:
+                    values = calibrated_ct_pixels(dataset)
+                except ImageValidationError:
+                    values = dicom_intensity_pixels(dataset)
+            response = frangi_2d(values, scales, alpha=alpha, beta=beta, bright=bright)
+            if float(response.max()) <= 0:
+                raise HTTPException(422, "No tubular response was found for these settings")
+            from services.radiology_frames import _png
+            return Response(_png((response * 255).astype("uint8")), media_type="image/png", headers={"X-Vessel-Scales": ",".join(str(item) for item in scales)})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except ImageValidationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    def _load_volume_for_vessel(slide, metadata, path, preset, sigma_min, sigma_max, sigma_step, alpha, beta, bright):
+        import numpy as np
+        if slide["file_type"] == "nifti":
+            payload, info = nifti_volume_bytes(path if path.is_file() else next(path.parent.glob("*.nii*")), "preview")
+        else:
+            ordered = [Path(item["path"]) for item in metadata.get("instances") or [] if item.get("path")]
+            instances = ordered or sorted(item for item in path.parent.iterdir() if item.is_file())
+            payload, info = dicom_volume_bytes(instances, "preview")
+        values = np.frombuffer(payload, dtype=np.float32).reshape(info["dimensions"], order="F").copy()
+        return values, info["spacing"], {
+            "sigmas": sigma_range(preset, sigma_min, sigma_max, sigma_step),
+            "alpha": alpha, "beta": beta, "bright": bright, "preview": info.get("preview"),
+        }
+
+    @router.post("/api/slides/{slide_id}/radiology/vessel-volume", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def start_vessel_volume(
+        slide_id: int,
+        preset: str = Query("all"),
+        sigma_min: float = Query(1.0, gt=0, le=20),
+        sigma_max: float = Query(5.0, gt=0, le=20),
+        sigma_step: float = Query(1.0, gt=0, le=10),
+        alpha: float = Query(0.5, gt=0, le=5),
+        beta: float = Query(0.5, gt=0, le=5),
+        bright: bool = Query(True),
+        current_user: dict = Depends(get_current_user),
+    ):
+        slide, metadata = _radiology_record(slide_id, current_user)
+        path = stored_path_fn(slide["filename"])
+        try:
+            job = start_volume_job(
+                lambda: _load_volume_for_vessel(slide, metadata, path, preset, sigma_min, sigma_max, sigma_step, alpha, beta, bright),
+                f"{slide_id}|{preset}|{bright}|{sigma_min}|{sigma_max}|{sigma_step}|{alpha}|{beta}",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return job
+
+    @router.get("/api/slides/{slide_id}/radiology/vessel-volume/{job_id}", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def vessel_volume_status(slide_id: int, job_id: str, current_user: dict = Depends(get_current_user)):
+        _radiology_record(slide_id, current_user)
+        status = job_status(job_id)
+        if not status:
+            raise HTTPException(404, "Vessel job not found")
+        return status
+
+    @router.post("/api/slides/{slide_id}/radiology/vessel-volume/{job_id}/cancel", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def vessel_volume_cancel(slide_id: int, job_id: str, current_user: dict = Depends(get_current_user)):
+        _radiology_record(slide_id, current_user)
+        if not cancel_job(job_id):
+            raise HTTPException(404, "Vessel job not found")
+        return {"job_id": job_id, "status": "cancelling"}
+
+    @router.get("/api/slides/{slide_id}/radiology/vessel-volume/{job_id}/data", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def vessel_volume_data(slide_id: int, job_id: str, current_user: dict = Depends(get_current_user)):
+        _radiology_record(slide_id, current_user)
+        found = job_volume(job_id)
+        if not found:
+            raise HTTPException(404, "Vessel volume is not ready")
+        volume, info = found
+        dimensions = info["dimensions"]
+        spacing = info["spacing"]
+        headers = {
+            "X-Dim-I": str(dimensions[0]), "X-Dim-J": str(dimensions[1]), "X-Dim-K": str(dimensions[2]),
+            "X-Spacing-I": str(spacing[0]), "X-Spacing-J": str(spacing[1]), "X-Spacing-K": str(spacing[2]),
+            "X-Dtype": "float32", "X-Value-Min": "0", "X-Value-Max": str(info.get("value_max") or 1),
+            "X-Vessel-Mean": str(info.get("vessel_mean") or 0),
+            "X-Vessel-P99": str(info.get("p99") or 0),
+            "X-Vessel-Nonzero": str(info.get("nonzero_fraction") or 0),
+            "X-Intensity-Unit": "vesselness", "X-Preview": "1" if info.get("preview") else "0",
+        }
+        return Response(volume.tobytes(order="F"), media_type="application/octet-stream", headers=headers)
+
+    @router.get("/api/slides/{slide_id}/radiology/vessel-volume/{job_id}/export", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
+    def vessel_volume_export(slide_id: int, job_id: str, current_user: dict = Depends(get_current_user)):
+        _radiology_record(slide_id, current_user)
+        found = job_volume(job_id)
+        if not found:
+            raise HTTPException(404, "Vessel volume is not ready")
+        volume, info = found
+        import io
+        import nibabel as nib
+        import numpy as np
+        spacing = info["spacing"]
+        affine = np.diag([float(spacing[0]), float(spacing[1]), float(spacing[2]), 1.0])
+        image = nib.Nifti1Image(np.asarray(volume, dtype=np.float32), affine)
+        image.header["descrip"] = b"Vista Frangi vesselness (derived)"
+        buffer = io.BytesIO()
+        nib.save(image, buffer)
+        return Response(buffer.getvalue(), media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="vesselness-{job_id}.nii"'})
 
     @router.get("/api/slides/{slide_id}/radiology/hu-mask", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
     def radiology_hu_mask(slide_id: int, index: int = Query(0, ge=0), min_hu: float = Query(...), max_hu: float = Query(...), color: str = Query("red"), scale: str = Query("hu"), plane: str = Query("axial"), current_user: dict = Depends(get_current_user)):
