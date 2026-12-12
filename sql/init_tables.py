@@ -33,7 +33,67 @@ def init_db(connect_fn):
                 pass
         if 'is_premium' not in user_columns:
             db.execute("ALTER TABLE users ADD is_premium BIT NOT NULL CONSTRAINT DF_users_is_premium DEFAULT 0")
+        if 'org_num' not in user_columns:
+            db.execute("ALTER TABLE users ADD org_num INT NULL")
+        if 'branch_num' not in user_columns:
+            db.execute("ALTER TABLE users ADD branch_num INT NULL")
+        if 'is_deleted' not in user_columns:
+            db.execute("ALTER TABLE users ADD is_deleted BIT NOT NULL CONSTRAINT DF_users_is_deleted DEFAULT 0")
         db.execute("UPDATE users SET username = 'ETDadmin' WHERE LOWER(username) = 'eidadmin' AND NOT EXISTS (SELECT 1 FROM users WHERE LOWER(username) = 'etdadmin')")
+
+        db.execute("""
+            IF OBJECT_ID('organization','U') IS NULL
+            CREATE TABLE organization (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                organization_name NVARCHAR(255) NOT NULL,
+                organization_number INT NOT NULL UNIQUE,
+                organization_location NVARCHAR(255) NULL,
+                organization_address NVARCHAR(1000) NULL,
+                created_at DATETIME2 NOT NULL CONSTRAINT DF_organization_created DEFAULT SYSUTCDATETIME(),
+                created_by INT NULL,
+                is_deleted BIT NOT NULL CONSTRAINT DF_organization_is_deleted DEFAULT 0
+            )
+        """)
+        db.execute("""
+            IF OBJECT_ID('organization_branches','U') IS NULL
+            CREATE TABLE organization_branches (
+                id INT IDENTITY(1,1) PRIMARY KEY,
+                organization_number INT NOT NULL,
+                branch_name NVARCHAR(255) NOT NULL,
+                branch_number INT NOT NULL UNIQUE,
+                branch_location NVARCHAR(255) NULL,
+                branch_address NVARCHAR(1000) NULL,
+                created_at DATETIME2 NOT NULL CONSTRAINT DF_organization_branches_created DEFAULT SYSUTCDATETIME(),
+                created_by INT NULL,
+                is_deleted BIT NOT NULL CONSTRAINT DF_organization_branches_is_deleted DEFAULT 0
+            )
+        """)
+        db.execute("IF COL_LENGTH('organization','is_deleted') IS NULL ALTER TABLE organization ADD is_deleted BIT NOT NULL CONSTRAINT DF_organization_is_deleted DEFAULT 0")
+        db.execute("IF COL_LENGTH('organization_branches','is_deleted') IS NULL ALTER TABLE organization_branches ADD is_deleted BIT NOT NULL CONSTRAINT DF_organization_branches_is_deleted DEFAULT 0")
+        db.execute("""
+            IF OBJECT_ID('FK_organization_branches_org','F') IS NULL
+               AND OBJECT_ID('organization','U') IS NOT NULL
+               AND OBJECT_ID('organization_branches','U') IS NOT NULL
+            ALTER TABLE organization_branches
+            ADD CONSTRAINT FK_organization_branches_org
+            FOREIGN KEY (organization_number) REFERENCES organization(organization_number)
+        """)
+        db.execute("""
+            IF OBJECT_ID('FK_users_org_num','F') IS NULL
+               AND COL_LENGTH('users','org_num') IS NOT NULL
+               AND OBJECT_ID('organization','U') IS NOT NULL
+            ALTER TABLE users
+            ADD CONSTRAINT FK_users_org_num
+            FOREIGN KEY (org_num) REFERENCES organization(organization_number)
+        """)
+        db.execute("""
+            IF OBJECT_ID('FK_users_branch_num','F') IS NULL
+               AND COL_LENGTH('users','branch_num') IS NOT NULL
+               AND OBJECT_ID('organization_branches','U') IS NOT NULL
+            ALTER TABLE users
+            ADD CONSTRAINT FK_users_branch_num
+            FOREIGN KEY (branch_num) REFERENCES organization_branches(branch_number)
+        """)
 
         db.execute("""
             IF OBJECT_ID('ai_features','U') IS NULL
@@ -151,7 +211,6 @@ def init_db(connect_fn):
             "file_size": "INT",
             "status": "TEXT NOT NULL DEFAULT 'New'",
             "reviewer": "TEXT NOT NULL DEFAULT ''",
-            "created_by": "VARCHAR(255) NOT NULL CONSTRAINT DF_cases_created_by DEFAULT ('')",
         }.items():
             if name not in case_columns:
                 db.execute(f"ALTER TABLE cases ADD {name} {definition}")

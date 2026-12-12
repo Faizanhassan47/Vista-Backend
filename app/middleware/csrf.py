@@ -15,10 +15,17 @@ from app.core.config import CSRF_PROTECTION_ENABLED
 class CSRFMiddleware(BaseHTTPMiddleware):
     """Guards against Cross-Site Request Forgery for authenticated browser sessions."""
 
+    CSRF_EXEMPT_PATHS = {
+        "/api/auth/login",
+        "/api/auth/refresh",
+    }
+
     async def dispatch(self, request: Request, call_next):
+        path = request.url.path
         if (
             CSRF_PROTECTION_ENABLED
             and request.method in {"POST", "PATCH", "PUT", "DELETE"}
+            and path not in self.CSRF_EXEMPT_PATHS
             and request.cookies.get("access_token")
         ):
             cookie_token = request.cookies.get("csrf_token")

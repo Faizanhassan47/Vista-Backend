@@ -65,16 +65,61 @@ from app.services.slide_cache import (
 
 
 _CASE_CODE = re.compile(r"CASE-(\d+)\Z", re.IGNORECASE)
+_TRAILING_DIGITS = re.compile(r"(\d{1,4})\Z")
+
+
+def _short_code(value: str | None, length: int = 3) -> str:
+    """Build an uppercase alphanumeric short code (padded/truncated to length)."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", str(value or "")).upper()
+    if not cleaned:
+        return "X" * length
+    if len(cleaned) >= length:
+        return cleaned[:length]
+    return cleaned.ljust(length, "X")
+
+
+def _sequence_from_case_id(value) -> int | None:
+    text = str(value or "").strip().upper()
+    match = _CASE_CODE.fullmatch(text)
+    if match:
+        return int(match.group(1))
+    match = _TRAILING_DIGITS.search(text)
+    if match:
+        return int(match.group(1))
+    return None
 
 
 def next_case_code(existing_ids) -> str:
-    """Return the next CASE-#### identifier that does not collide with existing rows."""
+    """Legacy helper: next CASE-#### identifier from existing rows."""
     highest = 0
     for value in existing_ids:
-        match = _CASE_CODE.fullmatch(str(value or "").strip())
-        if match:
-            highest = max(highest, int(match.group(1)))
+        number = _sequence_from_case_id(value)
+        if number is not None:
+            highest = max(highest, number)
     return f"CASE-{highest + 1:04d}"
+
+
+def next_case_sequence(existing_ids) -> int:
+    highest = 0
+    for value in existing_ids:
+        number = _sequence_from_case_id(value)
+        if number is not None:
+            highest = max(highest, number)
+    return highest + 1
+
+
+def build_structured_case_id(*, org_name, branch_name, patient_id, sequence: int) -> str:
+    """
+    Case ID pattern:
+      ORG(3) + [BR(3) if branch] + PATIENT(3) + SEQUENCE(3)
+    Example with branch: GMSHEA009006
+    Example without branch: GMS009006
+    """
+    org = _short_code(org_name, 3)
+    patient = f"{int(patient_id) % 1000:03d}"
+    seq = f"{int(sequence) % 1000:03d}"
+    branch = _short_code(branch_name, 3) if branch_name else ""
+    return f"{org}{branch}{patient}{seq}"
 
 
 def slide_dzi_url(slide_id: int, file_type: str | None) -> str | None:
@@ -139,10 +184,9 @@ def create_cases_router(
         return val
 
     def _case_number(value) -> int | None:
-        match = re.fullmatch(r"(?:CASE-)?(\d+)", str(value or "").strip(), re.IGNORECASE)
-        return int(match.group(1)) if match else None
+        return _sequence_from_case_id(value)
 
-    def _next_case_id(db, *, lock=False):
+    def _existing_case_sequences(db, *, lock=False):
         lock_hint = " WITH (TABLOCKX, HOLDLOCK)" if lock else ""
         numbered = []
         for row in db.execute(f"SELECT case_id FROM cases{lock_hint}").fetchall():
@@ -160,6 +204,56 @@ def create_cases_router(
                 number = None
             if number is not None:
                 numbered.append(number)
+        return numbered
+
+    def _org_branch_for_user(db, user: dict):
+        org_name = None
+        branch_name = None
+        org_num = user.get("org_num")
+        branch_num = user.get("branch_num")
+        if org_num is not None:
+            org = db.execute(
+                "SELECT organization_name FROM organization WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+                (org_num,),
+            ).fetchone()
+            if org:
+                org_name = org["organization_name"]
+        if branch_num is not None:
+            branch = db.execute(
+                """SELECT branch_name FROM organization_branches
+                   WHERE branch_number = ? AND (? IS NULL OR organization_number = ?) AND ISNULL(is_deleted, 0) = 0""",
+                (branch_num, org_num, org_num),
+            ).fetchone()
+            if branch:
+                branch_name = branch["branch_name"]
+        return org_name, branch_name
+
+    def _compose_case_id(db, user: dict, patient_id: int, *, lock=False) -> str:
+        patient = db.execute(
+            "SELECT id, patient_identifier FROM patients WHERE id = ?",
+            (patient_id,),
+        ).fetchone()
+        if not patient:
+            raise HTTPException(404, "Patient not found")
+        sequence = next_case_sequence(_existing_case_sequences(db, lock=lock))
+        # Prefer PatientID + case sequence when patient already uses the structured pattern.
+        ident = str(patient["patient_identifier"] or "").strip().upper()
+        if ident and not ident.startswith("PAT-") and re.fullmatch(r"[A-Z0-9]{3,9}\d{3}", ident):
+            return f"{ident}{sequence % 1000:03d}"
+        org_name, branch_name = _org_branch_for_user(db, user)
+        match = re.search(r"(\d{3,})\Z", ident)
+        patient_digits = int(match.group(1)) if match else int(patient_id)
+        return build_structured_case_id(
+            org_name=org_name or "ORG",
+            branch_name=branch_name,
+            patient_id=patient_digits,
+            sequence=sequence,
+        )
+
+    def _next_case_id(db, *, lock=False, user=None, patient_id=None):
+        if user is not None and patient_id is not None:
+            return _compose_case_id(db, user, int(patient_id), lock=lock)
+        numbered = _existing_case_sequences(db, lock=lock)
         if not numbered:
             return "CASE-0001"
         return f"CASE-{max(numbered) + 1:04d}"
@@ -456,8 +550,19 @@ def create_cases_router(
         return {"items": [serialize_case(row) for row in rows], "total": total, "limit": limit, "offset": offset}
 
     @router.get("/api/cases/next-id", dependencies=[Depends(require_roles(INTAKE_ROLES))])
-    def next_case_id():
+    def next_case_id(patient_id: int | None = None, current_user: dict = Depends(get_current_user)):
         with closing(connect()) as db:
+            if patient_id is not None:
+                case_code = _compose_case_id(db, current_user, patient_id, lock=False)
+                org_name, branch_name = _org_branch_for_user(db, current_user)
+                return {
+                    "case_id": case_code,
+                    "pattern": {
+                        "organization": _short_code(org_name or "ORG", 3),
+                        "branch": _short_code(branch_name, 3) if branch_name else None,
+                        "patient": f"{int(patient_id) % 1000:03d}",
+                    },
+                }
             rows = db.execute("SELECT case_id FROM cases").fetchall()
         return {"case_id": next_case_code(row["case_id"] for row in rows)}
 
@@ -470,6 +575,7 @@ def create_cases_router(
     @router.post("/api/cases", status_code=201, dependencies=[Depends(require_roles(INTAKE_ROLES))])
     async def create_case(
         case_id: str = Form(""),
+        patient_id: int | None = Form(None),
         description: str = Form(""),
         image: UploadFile | None = File(None),
         slide_label: str = Form("Slide 1"),
@@ -480,7 +586,12 @@ def create_cases_router(
         creator = (current_user.get("display_name") or current_user.get("username") or "").strip()
         try:
             with closing(connect()) as db:
-                case_code = _validated_case_id(case_id) if case_id.strip() else _next_case_id(db, lock=True)
+                if patient_id is not None:
+                    case_code = _compose_case_id(db, current_user, int(patient_id), lock=True)
+                elif case_id.strip():
+                    case_code = _validated_case_id(case_id)
+                else:
+                    case_code = _next_case_id(db, lock=True)
                 columns = {row["name"] for row in db.execute(
                     "SELECT COLUMN_NAME as name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
                 ).fetchall()}
