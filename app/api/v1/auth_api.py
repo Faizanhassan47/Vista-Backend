@@ -22,14 +22,18 @@ from app.core.config import (
     LOGIN_RATE_LIMIT,
     LOGIN_RATE_WINDOW_SECONDS,
     PASSWORD_MIN_LENGTH,
+    REFRESH_TOKEN_EXPIRE_DAYS,
     REQUIRE_PASSWORD_COMPLEXITY,
 )
 from app.core.security import (
     ADMIN_ROLES,
     ASSIGNABLE_USER_ROLES,
     create_access_token,
+    create_refresh_token,
+    decode_token,
     get_password_hash,
     is_protected_super_admin,
+    load_active_user,
     validate_password,
     verify_password,
 )
@@ -40,6 +44,8 @@ class UserCreate(BaseModel):
     display_name: str
     password: str
     role: str
+    org_num: int
+    branch_num: int
 
 
 class UserStatusUpdate(BaseModel):
@@ -49,6 +55,8 @@ class UserStatusUpdate(BaseModel):
 def create_auth_router(connect, require_roles, get_current_user, audit):
     router = APIRouter()
     login_attempts = defaultdict(deque)
+    access_max_age = ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    refresh_max_age = REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
 
     def is_super_admin(user):
         return user.get("role") == "Super Administrator" or is_protected_super_admin(user.get("username"))
@@ -57,6 +65,43 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
         if is_super_admin(user): 
             return set(ASSIGNABLE_USER_ROLES)
         return {"Laboratory Manager", "Pathologist"}
+
+    def issue_session_cookies(response: Response, username: str, role: str, *, rotate_refresh: bool = True):
+        access_token = create_access_token(data={"sub": username, "role": role})
+        response.set_cookie(
+            key="access_token",
+            value=access_token,
+            httponly=True,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+            max_age=access_max_age,
+            path="/",
+        )
+        if rotate_refresh:
+            refresh_token = create_refresh_token(data={"sub": username, "role": role})
+            response.set_cookie(
+                key="refresh_token",
+                value=refresh_token,
+                httponly=True,
+                secure=COOKIE_SECURE,
+                samesite="lax",
+                max_age=refresh_max_age,
+                path="/",
+            )
+        response.set_cookie(
+            key="csrf_token",
+            value=secrets.token_urlsafe(32),
+            httponly=False,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+            max_age=access_max_age,
+            path="/",
+        )
+
+    def clear_session_cookies(response: Response):
+        response.delete_cookie("access_token", path="/")
+        response.delete_cookie("refresh_token", path="/")
+        response.delete_cookie("csrf_token", path="/")
 
     # --- Authentication Endpoints ---
 
@@ -84,7 +129,7 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
 
         with closing(connect()) as db:
             user = db.execute("SELECT * FROM users WHERE username = ?", (form_data.username,)).fetchone()
-            if not user or not verify_password(form_data.password, user["password_hash"]):
+            if not user or user.get("is_deleted") or not verify_password(form_data.password, user["password_hash"]):
                 attempts.append(now)
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect username or password")
             if not user["is_active"]:
@@ -95,33 +140,28 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             audit(db, user["username"], "auth.login", "user", user["id"])
             db.commit()
 
-            access_token = create_access_token(data={"sub": user["username"], "role": user["role"]})
-            csrf_token = secrets.token_urlsafe(32)
-
             response = Response(content='{"message": "success"}', media_type="application/json")
-            response.set_cookie(
-                key="access_token",
-                value=access_token,
-                httponly=True,
-                secure=COOKIE_SECURE,
-                samesite="lax",
-                max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            )
-            response.set_cookie(
-                key="csrf_token",
-                value=csrf_token,
-                httponly=False,
-                secure=COOKIE_SECURE,
-                samesite="lax",
-                max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            )
+            issue_session_cookies(response, user["username"], user["role"], rotate_refresh=True)
             return response
+
+    @router.post("/api/auth/refresh")
+    def refresh_session(request: Request):
+        """Rotate access_token from the HttpOnly refresh_token cookie (used on every reload)."""
+        refresh_token = request.cookies.get("refresh_token")
+        if not refresh_token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+
+        payload = decode_token(refresh_token, expected_typ="refresh")
+        user = load_active_user(payload["sub"])
+
+        response = Response(content='{"message": "refreshed"}', media_type="application/json")
+        issue_session_cookies(response, user["username"], user["role"], rotate_refresh=True)
+        return response
 
     @router.post("/api/auth/logout")
     def logout(current_user: dict = Depends(get_current_user)):
         response = Response(content='{"message": "logged out"}', media_type="application/json")
-        response.delete_cookie("access_token")
-        response.delete_cookie("csrf_token")
+        clear_session_cookies(response)
         with closing(connect()) as db:
             audit(db, current_user["username"], "auth.logout", "user", current_user["id"])
             db.commit()
@@ -135,7 +175,8 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             httponly=False,
             secure=COOKIE_SECURE,
             samesite="lax",
-            max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            max_age=access_max_age,
+            path="/",
         )
         return {
             "username": current_user["username"],
@@ -148,52 +189,99 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
     @router.get("/api/users")
     def get_users(current_user: dict = Depends(require_roles(ADMIN_ROLES))):
         with closing(connect()) as db:
-            query = "SELECT id, username, display_name, role, is_active, is_premium, created_at, last_login FROM users"
+            query = """
+                SELECT u.id, u.username, u.display_name, u.role, u.is_active, u.is_premium,
+                       u.created_at, u.last_login, u.org_num, u.branch_num,
+                       o.organization_name, b.branch_name
+                FROM users u
+                LEFT JOIN organization o ON o.organization_number = u.org_num AND ISNULL(o.is_deleted, 0) = 0
+                LEFT JOIN organization_branches b ON b.branch_number = u.branch_num AND ISNULL(b.is_deleted, 0) = 0
+                WHERE ISNULL(u.is_deleted, 0) = 0
+            """
             if not is_super_admin(current_user):
-                query += " WHERE role <> 'Super Administrator' AND LOWER(username) NOT IN ('etddev', 'etdadmin')"
+                query += " AND u.role <> 'Super Administrator' AND LOWER(u.username) NOT IN ('etddev', 'etdadmin')"
+            query += " ORDER BY u.id"
             users = db.execute(query).fetchall()
             return [dict(u) for u in users]
 
     @router.post("/api/users")
     def create_user(user: UserCreate, current_user: dict = Depends(require_roles(ADMIN_ROLES))):
-        if is_protected_super_admin(user.username):
+        from app.api.v1.organization_api import next_sequential_id, reseed_identity
+
+        if is_protected_super_admin(user.username) and not is_super_admin(current_user):
             raise HTTPException(
                 status_code=403,
                 detail="Reserved protected-administrator usernames cannot be created through user management",
             )
         if user.role not in allowed_managed_roles(current_user):
             raise HTTPException(status_code=403, detail="You cannot create an account with this role")
+        if is_protected_super_admin(user.username) and user.role not in {"Super Administrator", "System Administrator"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Protected administrator usernames must use an administrator role",
+            )
         validate_password(user.password)
         with closing(connect()) as db:
+            org = db.execute(
+                "SELECT organization_number FROM organization WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+                (user.org_num,),
+            ).fetchone()
+            if not org:
+                raise HTTPException(status_code=400, detail="Organization number is required and must exist")
+            branch = db.execute(
+                "SELECT branch_number FROM organization_branches WHERE branch_number = ? AND organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+                (user.branch_num, user.org_num),
+            ).fetchone()
+            if not branch:
+                raise HTTPException(status_code=400, detail="Branch number must belong to the selected organization")
             if user.role == "Super Administrator":
-                count = db.execute("SELECT COUNT(*) AS count FROM users WITH (UPDLOCK,HOLDLOCK) WHERE role='Super Administrator'").fetchone()["count"]
+                count = db.execute("SELECT COUNT(*) AS count FROM users WITH (UPDLOCK,HOLDLOCK) WHERE role='Super Administrator' AND ISNULL(is_deleted, 0) = 0").fetchone()["count"]
                 if count >= 2:
                     raise HTTPException(status_code=409, detail="A maximum of two Super Administrators is allowed")
-            existing = db.execute("SELECT id FROM users WHERE username = ?", (user.username,)).fetchone()
+            existing = db.execute(
+                "SELECT id FROM users WHERE username = ? AND ISNULL(is_deleted, 0) = 0",
+                (user.username,),
+            ).fetchone()
             if existing:
                 raise HTTPException(status_code=400, detail="Username already exists")
 
             hashed = get_password_hash(user.password)
             try:
-                cursor = db.execute(
-                    "INSERT INTO users (username, display_name, role, password_hash) VALUES (?, ?, ?, ?)",
-                    (user.username, user.display_name, user.role, hashed),
-                )
-                audit(db, current_user["username"], "user.create", "user", cursor.lastrowid, user.role)
+                next_id = next_sequential_id(db, "users")
+                db.execute("SET IDENTITY_INSERT users ON")
+                try:
+                    db.execute(
+                        """
+                        INSERT INTO users (id, username, display_name, role, password_hash, org_num, branch_num)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (next_id, user.username, user.display_name, user.role, hashed, user.org_num, user.branch_num),
+                    )
+                finally:
+                    db.execute("SET IDENTITY_INSERT users OFF")
+                reseed_identity(db, "users")
+                audit(db, current_user["username"], "user.create", "user", next_id, user.role)
                 db.commit()
                 return {
-                    "id": cursor.lastrowid,
+                    "id": next_id,
                     "username": user.username,
                     "display_name": user.display_name,
                     "role": user.role,
+                    "org_num": user.org_num,
+                    "branch_num": user.branch_num,
                 }
+            except HTTPException:
+                raise
             except Exception:
                 raise HTTPException(status_code=500, detail="Could not create user")
 
     @router.delete("/api/users/{user_id}")
     def delete_user(user_id: int, current_user: dict = Depends(require_roles(ADMIN_ROLES))):
         with closing(connect()) as db:
-            target = db.execute("SELECT id, username, role FROM users WHERE id = ?", (user_id,)).fetchone()
+            target = db.execute(
+                "SELECT id, username, role FROM users WHERE id = ? AND ISNULL(is_deleted, 0) = 0",
+                (user_id,),
+            ).fetchone()
             if not target:
                 raise HTTPException(status_code=404, detail="User not found")
             if target["id"] == current_user["id"]:
@@ -201,17 +289,23 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             if target["role"] in {"Super Administrator", "System Administrator"} and not is_super_admin(current_user):
                 raise HTTPException(status_code=403, detail="Only a Super Administrator may delete administrator accounts")
 
-            count_row = db.execute("SELECT COUNT(*) as cnt FROM users").fetchone()
+            count_row = db.execute(
+                "SELECT COUNT(*) as cnt FROM users WHERE ISNULL(is_deleted, 0) = 0"
+            ).fetchone()
             if count_row and count_row["cnt"] <= 1:
                 raise HTTPException(status_code=400, detail="Cannot delete the last remaining user")
 
-            # Remove entitlement records first. Some deployed databases predate the
-            # cascading foreign-key migration, so relying on database cascades would
-            # leave a user deletion vulnerable to a constraint failure.
-            db.execute("DELETE FROM user_ai_feature_preferences WHERE user_id = ?", (user_id,))
-            db.execute("DELETE FROM user_subscriptions WHERE user_id = ?", (user_id,))
-            db.execute("DELETE FROM users WHERE id = ?", (user_id,))
-            audit(db, current_user["username"], "user.delete", "user", user_id)
+            # Soft-delete: hide from UI/login but keep the row in the database.
+            deleted_username = f"{target['username']}.deleted.{user_id}"
+            db.execute(
+                """
+                UPDATE users
+                SET is_deleted = 1, is_active = 0, username = ?
+                WHERE id = ?
+                """,
+                (deleted_username[:255], user_id),
+            )
+            audit(db, current_user["username"], "user.soft_delete", "user", user_id, target["username"])
             db.commit()
             return {"message": "User deleted successfully"}
 

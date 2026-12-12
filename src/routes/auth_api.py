@@ -22,14 +22,18 @@ from src.config.settings import (
     LOGIN_RATE_LIMIT,
     LOGIN_RATE_WINDOW_SECONDS,
     PASSWORD_MIN_LENGTH,
+    REFRESH_TOKEN_EXPIRE_DAYS,
     REQUIRE_PASSWORD_COMPLEXITY,
 )
 from src.utils.security import (
     ADMIN_ROLES,
     ASSIGNABLE_USER_ROLES,
     create_access_token,
+    create_refresh_token,
+    decode_token,
     get_password_hash,
     is_protected_super_admin,
+    load_active_user,
     validate_password,
     verify_password,
 )
@@ -49,6 +53,8 @@ class UserStatusUpdate(BaseModel):
 def create_auth_router(connect, require_roles, get_current_user, audit):
     router = APIRouter()
     login_attempts = defaultdict(deque)
+    access_max_age = ACCESS_TOKEN_EXPIRE_MINUTES * 60
+    refresh_max_age = REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60
 
     def is_super_admin(user):
         return user.get("role") == "Super Administrator" or is_protected_super_admin(user.get("username"))
@@ -57,6 +63,43 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
         if is_super_admin(user): 
             return set(ASSIGNABLE_USER_ROLES)
         return {"Laboratory Manager", "Pathologist"}
+
+    def issue_session_cookies(response: Response, username: str, role: str, *, rotate_refresh: bool = True):
+        access_token = create_access_token(data={"sub": username, "role": role})
+        response.set_cookie(
+            key="access_token",
+            value=access_token,
+            httponly=True,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+            max_age=access_max_age,
+            path="/",
+        )
+        if rotate_refresh:
+            refresh_token = create_refresh_token(data={"sub": username, "role": role})
+            response.set_cookie(
+                key="refresh_token",
+                value=refresh_token,
+                httponly=True,
+                secure=COOKIE_SECURE,
+                samesite="lax",
+                max_age=refresh_max_age,
+                path="/",
+            )
+        response.set_cookie(
+            key="csrf_token",
+            value=secrets.token_urlsafe(32),
+            httponly=False,
+            secure=COOKIE_SECURE,
+            samesite="lax",
+            max_age=access_max_age,
+            path="/",
+        )
+
+    def clear_session_cookies(response: Response):
+        response.delete_cookie("access_token", path="/")
+        response.delete_cookie("refresh_token", path="/")
+        response.delete_cookie("csrf_token", path="/")
 
     # --- Authentication Endpoints ---
 
@@ -95,33 +138,28 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             audit(db, user["username"], "auth.login", "user", user["id"])
             db.commit()
 
-            access_token = create_access_token(data={"sub": user["username"], "role": user["role"]})
-            csrf_token = secrets.token_urlsafe(32)
-
             response = Response(content='{"message": "success"}', media_type="application/json")
-            response.set_cookie(
-                key="access_token",
-                value=access_token,
-                httponly=True,
-                secure=COOKIE_SECURE,
-                samesite="lax",
-                max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            )
-            response.set_cookie(
-                key="csrf_token",
-                value=csrf_token,
-                httponly=False,
-                secure=COOKIE_SECURE,
-                samesite="lax",
-                max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            )
+            issue_session_cookies(response, user["username"], user["role"], rotate_refresh=True)
             return response
+
+    @router.post("/api/auth/refresh")
+    def refresh_session(request: Request):
+        """Rotate access_token from the HttpOnly refresh_token cookie (used on every reload)."""
+        refresh_token = request.cookies.get("refresh_token")
+        if not refresh_token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+
+        payload = decode_token(refresh_token, expected_typ="refresh")
+        user = load_active_user(payload["sub"])
+
+        response = Response(content='{"message": "refreshed"}', media_type="application/json")
+        issue_session_cookies(response, user["username"], user["role"], rotate_refresh=True)
+        return response
 
     @router.post("/api/auth/logout")
     def logout(current_user: dict = Depends(get_current_user)):
         response = Response(content='{"message": "logged out"}', media_type="application/json")
-        response.delete_cookie("access_token")
-        response.delete_cookie("csrf_token")
+        clear_session_cookies(response)
         with closing(connect()) as db:
             audit(db, current_user["username"], "auth.logout", "user", current_user["id"])
             db.commit()
@@ -129,13 +167,15 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
 
     @router.get("/api/auth/me")
     def read_users_me(response: Response, current_user: dict = Depends(get_current_user)):
+        # Keep CSRF fresh; access token is rotated via /api/auth/refresh on reload.
         response.set_cookie(
             key="csrf_token",
             value=secrets.token_urlsafe(32),
             httponly=False,
             secure=COOKIE_SECURE,
             samesite="lax",
-            max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            max_age=access_max_age,
+            path="/",
         )
         return {
             "username": current_user["username"],

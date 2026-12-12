@@ -1529,7 +1529,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
         except (TypeError, ValueError):
             stored = {}
         values.update({key: value for key, value in stored.items() if value is not None})
-        return {'title': values.get('platform_title') or 'Digital Pathology Platform', 'subtitle': values.get('platform_subtitle') or 'Digital Pathology Platform', 'logo': values.get('platform_logo_data') or None, 'logoSize': values.get('platform_logo_size') or '32', 'titleSize': values.get('platform_title_size') or '14', 'subtitleSize': values.get('platform_subtitle_size') or '10', 'theme': values.get('platform_theme') or 'dark', 'primaryColor': values.get('platform_primary_color') or '#4a90c2', 'secondaryColor': values.get('platform_secondary_color') or '#087f8c'}
+        return {'title': values.get('platform_title') or 'Digital Pathology Platform', 'subtitle': values.get('platform_subtitle') or 'Digital Pathology Platform', 'logo': values.get('platform_logo_data') or None, 'logoSize': values.get('platform_logo_size') or '32', 'titleSize': values.get('platform_title_size') or '14', 'subtitleSize': values.get('platform_subtitle_size') or '10', 'theme': values.get('platform_theme') or 'light', 'primaryColor': values.get('platform_primary_color') or '#CA3D33', 'secondaryColor': values.get('platform_secondary_color') or '#a8322b'}
 
     @router.put('/settings/{key}')
     def update_setting(key:str,item:SettingUpdate,user=Depends(require_roles(administrators))):

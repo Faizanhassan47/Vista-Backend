@@ -56,19 +56,19 @@ _AI_MODELS = BACKEND_DIR.parent / "Ai models" / "hovernet"
 HOVERNET_PYTHON = Path(
     os.getenv(
         "HOVERNET_PYTHON",
-        r"E:\Pathology-Integrated\hovernet\.venv\Scripts\python.exe",
+        str(_AI_MODELS / ".venv" / "Scripts" / "python.exe"),
     )
 )
 HOVERNET_WORKER = Path(
     os.getenv(
         "HOVERNET_WORKER",
-        r"E:\Pathology-Integrated\hovernet\hovernet_worker.py",
+        str(_AI_MODELS / "hovernet_worker.py"),
     )
 )
 HOVERNET_WORKDIR = Path(
     os.getenv(
         "HOVERNET_WORKDIR",
-        r"E:\Pathology-Integrated\hovernet\hover_net",
+        str(_AI_MODELS / "hover_net"),
     )
 )
 

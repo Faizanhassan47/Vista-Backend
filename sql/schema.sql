@@ -94,7 +94,6 @@ CREATE TABLE dbo.cases (
     due_at              DATETIME2 NULL,
     exception_reason    NVARCHAR(2000) NULL,
     reviewer            VARCHAR(255) NOT NULL CONSTRAINT DF_cases_reviewer DEFAULT (''),
-    created_by          VARCHAR(255) NOT NULL CONSTRAINT DF_cases_created_by DEFAULT (''),
     created_at          DATETIME2 NOT NULL CONSTRAINT DF_cases_created DEFAULT (SYSUTCDATETIME())
 );
 GO

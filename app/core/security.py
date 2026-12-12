@@ -12,6 +12,7 @@ from app.core.config import (
     SECRET_KEY,
     ALGORITHM,
     ACCESS_TOKEN_EXPIRE_MINUTES,
+    REFRESH_TOKEN_EXPIRE_DAYS,
     PASSWORD_MIN_LENGTH,
     REQUIRE_PASSWORD_COMPLEXITY,
 )
@@ -96,8 +97,43 @@ def create_access_token(data: dict) -> str:
     """Issues a signed JWT access token with an expiration timestamp."""
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "typ": "access"})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def create_refresh_token(data: dict) -> str:
+    """Issues a signed JWT refresh token (HttpOnly cookie) for session renewal."""
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    to_encode.update({"exp": expire, "typ": "refresh"})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_token(token: str, *, expected_typ: str | None = None) -> dict:
+    """Decode a JWT and optionally enforce token type (access / refresh)."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token",
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+
+    if expected_typ and payload.get("typ", "access") != expected_typ:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type")
+    if not payload.get("sub"):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    return payload
+
+
+def load_active_user(username: str) -> dict:
+    with connect() as db:
+        user = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        if user is None or not user["is_active"] or user.get("is_deleted"):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Inactive user")
+        return dict(user)
 
 
 def get_current_user(request: Request) -> dict:
@@ -114,24 +150,8 @@ def get_current_user(request: Request) -> dict:
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username: str = payload.get("sub")
-        if username is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired authentication token",
-        )
-    except jwt.PyJWTError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-    with connect() as db:
-        user = db.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        if user is None or not user["is_active"]:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Inactive user")
-        return dict(user)
+    payload = decode_token(token, expected_typ="access")
+    return load_active_user(payload["sub"])
 
 
 def require_roles(allowed_roles: list[str]):

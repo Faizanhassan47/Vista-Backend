@@ -166,7 +166,7 @@ class PatientCreate(BaseModel):
     middle_name: str | None = Field(default=None, max_length=120)
     last_name: str = Field(min_length=1, max_length=120)
     date_of_birth: date | None = None
-    sex: str | None = Field(default=None, pattern=r"^(Female|Male|Intersex|Unknown|Not stated)$")
+    sex: str | None = Field(default=None, pattern=r"^(Female|Male)$")
     gender_identity: str | None = Field(default=None, max_length=80)
     blood_group: str | None = Field(default=None, pattern=r"^(A|B|AB|O)[+-]$")
     phone: str | None = Field(default=None, max_length=40)
@@ -207,7 +207,7 @@ class PatientUpdate(BaseModel):
     middle_name: str | None = Field(default=None, max_length=120)
     last_name: str | None = Field(default=None, min_length=1, max_length=120)
     date_of_birth: date | None = None
-    sex: str | None = Field(default=None, pattern=r"^(Female|Male|Intersex|Unknown|Not stated)$")
+    sex: str | None = Field(default=None, pattern=r"^(Female|Male)$")
     gender_identity: str | None = Field(default=None, max_length=80)
     blood_group: str | None = Field(default=None, pattern=r"^(A|B|AB|O)[+-]$")
     phone: str | None = Field(default=None, max_length=40)
@@ -869,9 +869,10 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         history=db.execute("SELECT history_json,revision_number,updated_at FROM patient_medical_history WHERE patient_id=?",(patient_id,)).fetchone()
         counts=db.execute("""SELECT
           (SELECT COUNT(DISTINCT case_id) FROM accessions WHERE patient_id=? AND case_id IS NOT NULL) total_cases,
+          (SELECT COUNT(DISTINCT c.id) FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? AND CONVERT(VARCHAR(50), c.status)='Reviewed') completed_cases,
           (SELECT COUNT(*) FROM patient_tests WHERE patient_id=?) total_tests,
           (SELECT COUNT(*) FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? AND r.status='Finalized') total_finalized_reports,
-          (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*4).fetchone()
+          (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*5).fetchone()
         recent_cases=db.execute("SELECT TOP 5 c.id,c.case_id,c.status,c.created_at,a.accession_number FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at DESC",(patient_id,)).fetchall()
         recent_tests=db.execute("SELECT TOP 5 id,test_identifier,test_name,status,COALESCE(result_date,order_date,created_at) event_at FROM patient_tests WHERE patient_id=? ORDER BY event_at DESC",(patient_id,)).fetchall()
         recent_reports=db.execute("SELECT TOP 5 r.id,r.case_id,r.version,r.status,r.reviewer_name,r.created_at,r.finalized_at FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.created_at DESC",(patient_id,)).fetchall()

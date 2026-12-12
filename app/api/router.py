@@ -10,6 +10,7 @@ from app.api.v1.patient_api import (
     create_patient_router,
     init_patient_schema,
 )
+from app.api.v1.organization_api import create_organization_router
 from app.api.v1.platform_api import (
     create_platform_router,
     init_platform_schema,
@@ -144,6 +145,14 @@ def create_api_router(
             connect=connect_fn,
             require_roles=require_roles_fn,
             get_current_user=get_current_user_fn,
+            audit=audit_fn,
+        )
+    )
+
+    master_router.include_router(
+        create_organization_router(
+            connect=connect_fn,
+            require_roles=require_roles_fn,
             audit=audit_fn,
         )
     )

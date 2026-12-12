@@ -11,8 +11,9 @@ import shutil
 from uuid import uuid4
 
 import pyodbc
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Response
 from fastapi.responses import FileResponse
+from fpdf import FPDF
 from app.services.object_storage import delete_case_file, relocate_case_file
 from pydantic import BaseModel, Field, field_validator
 
@@ -166,7 +167,7 @@ class PatientCreate(BaseModel):
     middle_name: str | None = Field(default=None, max_length=120)
     last_name: str = Field(min_length=1, max_length=120)
     date_of_birth: date | None = None
-    sex: str | None = Field(default=None, pattern=r"^(Female|Male|Intersex|Unknown|Not stated)$")
+    sex: str | None = Field(default=None, pattern=r"^(Female|Male)$")
     gender_identity: str | None = Field(default=None, max_length=80)
     blood_group: str | None = Field(default=None, pattern=r"^(A|B|AB|O)[+-]$")
     phone: str | None = Field(default=None, max_length=40)
@@ -207,7 +208,7 @@ class PatientUpdate(BaseModel):
     middle_name: str | None = Field(default=None, max_length=120)
     last_name: str | None = Field(default=None, min_length=1, max_length=120)
     date_of_birth: date | None = None
-    sex: str | None = Field(default=None, pattern=r"^(Female|Male|Intersex|Unknown|Not stated)$")
+    sex: str | None = Field(default=None, pattern=r"^(Female|Male)$")
     gender_identity: str | None = Field(default=None, max_length=80)
     blood_group: str | None = Field(default=None, pattern=r"^(A|B|AB|O)[+-]$")
     phone: str | None = Field(default=None, max_length=40)
@@ -325,6 +326,275 @@ def _serialize_patient(row):
     return item
 
 
+def _short_code(value: str | None, length: int = 3) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", str(value or "")).upper()
+    if not cleaned:
+        return "X" * length
+    if len(cleaned) >= length:
+        return cleaned[:length]
+    return cleaned.ljust(length, "X")
+
+
+def _org_branch_for_user(db, user: dict):
+    org_name = None
+    branch_name = None
+    org_num = user.get("org_num")
+    branch_num = user.get("branch_num")
+    if org_num is not None:
+        org = db.execute(
+            "SELECT organization_name FROM organization WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+            (org_num,),
+        ).fetchone()
+        if org:
+            org_name = org["organization_name"]
+    if branch_num is not None:
+        branch = db.execute(
+            """SELECT branch_name FROM organization_branches
+               WHERE branch_number = ? AND (? IS NULL OR organization_number = ?) AND ISNULL(is_deleted, 0) = 0""",
+            (branch_num, org_num, org_num),
+        ).fetchone()
+        if branch:
+            branch_name = branch["branch_name"]
+    return org_name, branch_name
+
+
+def build_structured_patient_id(*, org_name, branch_name, sequence: int) -> str:
+    """Patient ID: ORG(3) + [BR(3) if branch] + SEQUENCE(3). Example: GMSHEA009"""
+    org = _short_code(org_name or "ORG", 3)
+    branch = _short_code(branch_name, 3) if branch_name else ""
+    return f"{org}{branch}{int(sequence) % 1000:03d}"
+
+
+def _next_patient_sequence_for_prefix(db, prefix: str) -> int:
+    rows = db.execute(
+        "SELECT patient_identifier FROM patients WITH (UPDLOCK, HOLDLOCK) WHERE patient_identifier LIKE ?",
+        (f"{prefix}%",),
+    ).fetchall()
+    highest = 0
+    for row in rows:
+        ident = str(row["patient_identifier"] or "")
+        if not ident.startswith(prefix):
+            continue
+        suffix = ident[len(prefix):]
+        if suffix.isdigit():
+            highest = max(highest, int(suffix))
+    if highest == 0:
+        # Keep legacy PAT-###### sequences from colliding when prefix is unused.
+        legacy = db.execute(
+            "SELECT patient_identifier FROM patients WHERE patient_identifier LIKE 'PAT-%'"
+        ).fetchall()
+        for row in legacy:
+            match = re.fullmatch(r"PAT-(\d+)", str(row["patient_identifier"] or ""), re.IGNORECASE)
+            if match:
+                highest = max(highest, int(match.group(1)) % 1000)
+    return highest + 1
+
+
+def allocate_patient_identifier(db, user: dict) -> str:
+    org_name, branch_name = _org_branch_for_user(db, user)
+    org = _short_code(org_name or "ORG", 3)
+    branch = _short_code(branch_name, 3) if branch_name else ""
+    prefix = f"{org}{branch}"
+    sequence = _next_patient_sequence_for_prefix(db, prefix)
+    return build_structured_patient_id(org_name=org_name or "ORG", branch_name=branch_name, sequence=sequence)
+
+
+def _pdf_text(value):
+    return str(value or "").replace("\r\n", "\n").encode("latin-1", "replace").decode("latin-1")
+
+
+def _format_pdf_date(value, date_only=False):
+    if value in (None, ""):
+        return "Not recorded"
+    if isinstance(value, datetime):
+        return value.strftime("%b %d, %Y %H:%M") if not date_only else value.strftime("%b %d, %Y")
+    if isinstance(value, date):
+        return value.strftime("%b %d, %Y")
+    text = str(value)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.strftime("%b %d, %Y %H:%M") if not date_only else parsed.strftime("%b %d, %Y")
+    except ValueError:
+        return text
+
+
+def _format_history_values(value):
+    if value in (None, "", [], {}):
+        return "None recorded"
+    if isinstance(value, list):
+        parts = [str(item).strip() for item in value if str(item).strip()]
+        return ", ".join(parts) if parts else "None recorded"
+    if isinstance(value, dict):
+        parts = [f"{key}: {val}" for key, val in value.items() if val not in (None, "")]
+        return "; ".join(parts) if parts else "None recorded"
+    return str(value)
+
+
+def _build_patient_pdf(data, exported_by: str) -> bytes:
+    patient = data.get("patient") or {}
+    summary = data.get("summary") or {}
+    medical = data.get("medical_history") or {}
+    history = medical.get("history") or {}
+    cases = data.get("case_history") or data.get("recent_cases") or []
+    reports = data.get("reports") or []
+    slides = data.get("slides") or []
+    tests = data.get("test_history") or []
+    notes = data.get("clinical_notes") or []
+
+    pdf = FPDF(format="A4", unit="mm")
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.set_margins(12, 12, 12)
+    pdf.add_page()
+    page_width = pdf.w - pdf.l_margin - pdf.r_margin
+    light_blue = (228, 239, 248)
+    medium_blue = (47, 111, 162)
+    dark_blue = (19, 60, 104)
+    border_blue = (159, 191, 218)
+
+    def line_break(height=4):
+        pdf.ln(height)
+
+    def section(title, content, emphasized=False):
+        if pdf.get_y() > 250:
+            pdf.add_page()
+        pdf.set_fill_color(*(medium_blue if emphasized else light_blue))
+        pdf.set_text_color(*(255, 255, 255) if emphasized else dark_blue)
+        pdf.set_draw_color(*border_blue)
+        pdf.set_font("helvetica", "B", 10.5)
+        pdf.cell(page_width, 7, _pdf_text(title), border=1, ln=True, fill=True)
+        start_y = pdf.get_y()
+        pdf.set_text_color(48, 68, 88)
+        pdf.set_font("helvetica", "", 9.5)
+        pdf.multi_cell(page_width, 5, _pdf_text(content or "Not recorded."), border=0)
+        end_y = pdf.get_y()
+        pdf.rect(pdf.l_margin, start_y, page_width, max(11, end_y - start_y), style="D")
+        if end_y - start_y < 11:
+            pdf.set_y(start_y + 11)
+        line_break(3)
+
+    def kv_block(title, rows):
+        if pdf.get_y() > 245:
+            pdf.add_page()
+        pdf.set_fill_color(*light_blue)
+        pdf.set_text_color(*dark_blue)
+        pdf.set_draw_color(*border_blue)
+        pdf.set_font("helvetica", "B", 10.5)
+        pdf.cell(page_width, 7, _pdf_text(title), border=1, ln=True, fill=True)
+        top = pdf.get_y()
+        pdf.set_font("helvetica", "", 8.5)
+        for index, (label, value) in enumerate(rows):
+            y = top + index * 6.5
+            pdf.set_xy(pdf.l_margin + 4, y)
+            pdf.set_text_color(100, 125, 151)
+            pdf.cell(42, 5, f"{label}:")
+            pdf.set_text_color(48, 68, 88)
+            pdf.set_font("helvetica", "B", 8.5)
+            pdf.cell(page_width - 50, 5, _pdf_text(value or "Not recorded"))
+            pdf.set_font("helvetica", "", 8.5)
+        height = max(11, len(rows) * 6.5 + 2)
+        pdf.rect(pdf.l_margin, top, page_width, height, style="D")
+        pdf.set_y(top + height + 3)
+
+    pdf.set_text_color(*dark_blue)
+    pdf.set_font("helvetica", "B", 18)
+    pdf.cell(page_width, 10, "Patient Profile Export", ln=True)
+    pdf.set_font("helvetica", "", 9)
+    pdf.set_text_color(100, 125, 151)
+    pdf.cell(page_width, 5, "Digital Pathology Image Management System", ln=True)
+    pdf.cell(page_width, 5, f"Exported {_format_pdf_date(datetime.now(timezone.utc))} by {_pdf_text(exported_by)}", ln=True)
+    line_break(4)
+
+    age = patient.get("age")
+    dob_text = _format_pdf_date(patient.get("date_of_birth"), date_only=True)
+    if age is not None:
+        dob_text = f"{dob_text} ({age} years)"
+
+    kv_block("Patient identifiers", [
+        ("Name", patient.get("display_label")),
+        ("Patient ID", patient.get("patient_identifier")),
+        ("CNIC", patient.get("cnic")),
+        ("MRN", patient.get("medical_record_number")),
+        ("Status", patient.get("status")),
+    ])
+    kv_block("Demographics", [
+        ("Date of birth", dob_text),
+        ("Gender", patient.get("sex")),
+        ("Blood group", patient.get("blood_group")),
+        ("Phone", patient.get("phone")),
+        ("Address", patient.get("address")),
+    ])
+    kv_block("Summary metrics", [
+        ("Total patient cases", summary.get("total_cases", 0)),
+        ("Completed cases", summary.get("completed_cases", 0)),
+        ("Finalized reports", summary.get("total_finalized_reports", 0)),
+        ("Digital slides", summary.get("total_slides", 0)),
+        ("Ordered tests", summary.get("total_tests", 0)),
+    ])
+
+    history_lines = [
+        f"Allergies: {_format_history_values(history.get('allergies'))}",
+        f"Chronic conditions: {_format_history_values(history.get('chronicConditions'))}",
+        f"Previous surgeries: {_format_history_values(history.get('surgicalHistory'))}",
+        f"Current medications: {_format_history_values(history.get('medications'))}",
+        f"Family history: {_format_history_values(history.get('familyHistory'))}",
+        f"Revision: {medical.get('revision_number', 0)}",
+    ]
+    section("Important medical history", "\n".join(history_lines))
+
+    if cases:
+        case_lines = [
+            f"{item.get('case_id') or item.get('id')} - {item.get('status') or 'Unknown'}"
+            f" | Accession: {item.get('accession_number') or 'N/A'}"
+            f" | {_format_pdf_date(item.get('created_at'))}"
+            for item in cases
+        ]
+        section("Case history", "\n".join(case_lines))
+    else:
+        section("Case history", "No cases linked to this patient.")
+
+    if tests:
+        test_lines = [
+            f"{item.get('test_identifier') or item.get('id')}: {item.get('test_name') or 'Unnamed test'}"
+            f" - {item.get('status') or 'Unknown'}"
+            for item in tests
+        ]
+        section("Test history", "\n".join(test_lines))
+
+    if reports:
+        report_lines = [
+            f"Report #{item.get('id')} (v{item.get('version')}) - {item.get('status') or 'Unknown'}"
+            f" | Case {item.get('case_id')}"
+            f" | {_format_pdf_date(item.get('finalized_at') or item.get('created_at'))}"
+            for item in reports
+        ]
+        section("Reports", "\n".join(report_lines))
+
+    if slides:
+        slide_lines = [
+            f"Slide #{item.get('id')}: {item.get('label') or 'Unlabeled'}"
+            f" | {item.get('stain') or 'Stain N/A'}"
+            f" | {item.get('file_type') or item.get('format') or 'File'}"
+            f" | QC: {item.get('qc_status') or 'N/A'}"
+            for item in slides
+        ]
+        section("Digital slides", "\n".join(slide_lines))
+
+    if notes:
+        note_lines = [
+            f"{_format_pdf_date(item.get('created_at'))}: {item.get('note_text') or item.get('content') or item.get('body') or 'Note'}"
+            for item in notes
+        ]
+        section("Clinical notes", "\n".join(note_lines))
+
+    pdf.set_draw_color(*dark_blue)
+    pdf.line(pdf.l_margin, pdf.get_y() + 2, pdf.l_margin + page_width, pdf.get_y() + 2)
+    pdf.ln(5)
+    pdf.set_font("helvetica", "I", 7.5)
+    pdf.set_text_color(75, 95, 115)
+    pdf.cell(page_width, 5, "Confidential Medical Record - Intended for authorized clinical use only.")
+    return bytes(pdf.output())
+
+
 def _page(page: int, page_size: int):
     return (page - 1) * page_size
 
@@ -386,11 +656,10 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
                 raise HTTPException(409, detail={"message": "A patient with this identifier already exists", "patient_id": duplicate["id"]})
             try:
                 care_team_str = json.dumps(item.care_team) if isinstance(item.care_team, list) else item.care_team
+                identifier = item.patient_identifier or allocate_patient_identifier(db, user)
                 cur = db.execute("""INSERT INTO patients (external_id,display_label,patient_identifier,cnic,medical_record_number,first_name,middle_name,last_name,date_of_birth,sex,gender_identity,blood_group,phone,address,status,demographics_json,created_by,updated_by,organization_id,facility_name,department,care_team,consent_status,legal_hold,retention_until)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, item.patient_identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
                 patient_id = cur.lastrowid
-                identifier = item.patient_identifier or f"PAT-{patient_id:06d}"
-                db.execute("UPDATE patients SET patient_identifier=? WHERE id=?", (identifier, patient_id))
                 audit(db, user["username"], "patient.create", "patient", patient_id, json.dumps({"patient_identifier": identifier}))
                 db.commit()
             except pyodbc.IntegrityError:
@@ -869,9 +1138,10 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         history=db.execute("SELECT history_json,revision_number,updated_at FROM patient_medical_history WHERE patient_id=?",(patient_id,)).fetchone()
         counts=db.execute("""SELECT
           (SELECT COUNT(DISTINCT case_id) FROM accessions WHERE patient_id=? AND case_id IS NOT NULL) total_cases,
+          (SELECT COUNT(DISTINCT c.id) FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? AND CONVERT(VARCHAR(50), c.status)='Reviewed') completed_cases,
           (SELECT COUNT(*) FROM patient_tests WHERE patient_id=?) total_tests,
           (SELECT COUNT(*) FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? AND r.status='Finalized') total_finalized_reports,
-          (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*4).fetchone()
+          (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*5).fetchone()
         recent_cases=db.execute("SELECT TOP 5 c.id,c.case_id,c.status,c.created_at,a.accession_number FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at DESC",(patient_id,)).fetchall()
         recent_tests=db.execute("SELECT TOP 5 id,test_identifier,test_name,status,COALESCE(result_date,order_date,created_at) event_at FROM patient_tests WHERE patient_id=? ORDER BY event_at DESC",(patient_id,)).fetchall()
         recent_reports=db.execute("SELECT TOP 5 r.id,r.case_id,r.version,r.status,r.reviewer_name,r.created_at,r.finalized_at FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.created_at DESC",(patient_id,)).fetchall()
@@ -883,19 +1153,57 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         with connect() as db:
             data=complete_profile_data(db,patient_id); audit(db,user["username"],"patient.profile.view","patient",patient_id); db.commit(); return data
 
+    def _export_patient_payload(db, patient_id: int, username: str):
+        data = complete_profile_data(db, patient_id)
+        data.update({
+            "exported_at": datetime.now(timezone.utc).isoformat(),
+            "provenance": {"system": "Digital Pathology Image Management System", "exported_by": username},
+        })
+        data["case_history"] = [dict(x) for x in db.execute(
+            "SELECT c.id,c.case_id,c.status,c.created_at,a.accession_number,a.order_id FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at",
+            (patient_id,),
+        ).fetchall()]
+        data["test_history"] = [dict(x) for x in db.execute(
+            "SELECT * FROM patient_tests WHERE patient_id=? ORDER BY id", (patient_id,)
+        ).fetchall()]
+        data["reports"] = [dict(x) for x in db.execute(
+            "SELECT r.* FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.id",
+            (patient_id,),
+        ).fetchall()]
+        data["slides"] = [dict(x) for x in db.execute(
+            "SELECT s.id,s.case_id,s.label,s.stain,s.filename,s.file_type,s.format,s.created_at,s.qc_status FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=? ORDER BY s.id",
+            (patient_id,),
+        ).fetchall()]
+        data["clinical_notes"] = [dict(x) for x in db.execute(
+            "SELECT * FROM patient_clinical_notes WHERE patient_id=? AND is_archived=0 ORDER BY id",
+            (patient_id,),
+        ).fetchall()]
+        data["attachments"] = [dict(x) for x in db.execute(
+            "SELECT id,case_id,document_type,original_filename,content_type,file_size,description,uploaded_by,created_at FROM patient_documents WHERE patient_id=? AND archived_at IS NULL ORDER BY id",
+            (patient_id,),
+        ).fetchall()]
+        return data
+
     @router.get("/{patient_id}/export")
     def export_patient(patient_id:int,user=Depends(require_roles(EXPORT_ROLES))):
         with connect() as db:
-            data=complete_profile_data(db,patient_id)
-            data.update({"exported_at":datetime.now(timezone.utc).isoformat(),"provenance":{"system":"Digital Pathology Image Management System","exported_by":user["username"]}})
-            data["case_history"]=[dict(x) for x in db.execute("SELECT c.id,c.case_id,c.status,c.created_at,a.accession_number,a.order_id FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at",(patient_id,)).fetchall()]
-            data["test_history"]=[dict(x) for x in db.execute("SELECT * FROM patient_tests WHERE patient_id=? ORDER BY id",(patient_id,)).fetchall()]
-            data["reports"]=[dict(x) for x in db.execute("SELECT r.* FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.id",(patient_id,)).fetchall()]
-            data["slides"]=[dict(x) for x in db.execute("SELECT s.id,s.case_id,s.label,s.stain,s.filename,s.file_type,s.format,s.created_at,s.qc_status FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=? ORDER BY s.id",(patient_id,)).fetchall()]
-            data["clinical_notes"]=[dict(x) for x in db.execute("SELECT * FROM patient_clinical_notes WHERE patient_id=? AND is_archived=0 ORDER BY id",(patient_id,)).fetchall()]
-            data["attachments"]=[dict(x) for x in db.execute("SELECT id,case_id,document_type,original_filename,content_type,file_size,description,uploaded_by,created_at FROM patient_documents WHERE patient_id=? AND archived_at IS NULL ORDER BY id",(patient_id,)).fetchall()]
+            data = _export_patient_payload(db, patient_id, user["username"])
             audit(db,user["username"],"patient.export","patient",patient_id); db.commit()
         return data
+
+    @router.get("/{patient_id}/export.pdf")
+    def export_patient_pdf(patient_id:int,user=Depends(require_roles(EXPORT_ROLES))):
+        with connect() as db:
+            data = _export_patient_payload(db, patient_id, user["username"])
+            audit(db,user["username"],"patient.export.pdf","patient",patient_id); db.commit()
+        identifier = (data.get("patient") or {}).get("patient_identifier") or f"patient_{patient_id}"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(identifier))
+        output = _build_patient_pdf(data, user["username"])
+        return Response(
+            content=output,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={safe_name}_profile.pdf"},
+        )
 
     @router.post("/import")
     def import_patient(item:PatientImportRequest,user=Depends(require_roles(["System Administrator","Laboratory Manager"]))):

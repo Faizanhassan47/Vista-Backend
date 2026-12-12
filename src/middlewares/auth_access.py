@@ -21,6 +21,7 @@ logger = logging.getLogger("pathology.auth_middleware")
 # Endpoints that are explicitly public and do not require user authentication
 PUBLIC_PREFIXES = (
     "/api/auth/login",
+    "/api/auth/refresh",
     "/api/status",
     "/docs",
     "/openapi.json",
@@ -39,9 +40,11 @@ def extract_token_from_request(request: Request) -> str | None:
 
 
 def decode_and_verify_token(token: str) -> dict | None:
-    """Verifies JWT signature and extracts user payload."""
+    """Verifies JWT signature and extracts user payload (access tokens only)."""
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("typ", "access") != "access":
+            return None
         return payload
     except jwt.PyJWTError:
         return None

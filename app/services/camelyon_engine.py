@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 
 ROOT_DIR = Path(__file__).resolve().parents[3]  # repo root
-CAMELYON_ROOT = ROOT_DIR / "camelyon"
+CAMELYON_ROOT = ROOT_DIR / "Ai models" / "camelyon"
 CAMELYON_PYTHON = Path(os.getenv("CAMELYON_PYTHON", str(CAMELYON_ROOT / ".venv" / "Scripts" / "python.exe")))
 CAMELYON_WORKER = Path(os.getenv("CAMELYON_WORKER", str(CAMELYON_ROOT / "camelyon_worker.py")))
 CAMELYON_WORKDIR = Path(os.getenv("CAMELYON_WORKDIR", str(CAMELYON_ROOT)))
