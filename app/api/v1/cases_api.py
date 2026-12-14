@@ -228,6 +228,44 @@ def create_cases_router(
                 branch_name = branch["branch_name"]
         return org_name, branch_name
 
+    def _case_id_is_taken(db, case_code: str) -> bool:
+        code = str(case_code or "").strip()
+        if not code:
+            return False
+        if db.execute("SELECT 1 AS ok FROM cases WHERE case_id = ?", (code,)).fetchone():
+            return True
+        if db.execute("SELECT 1 AS ok FROM accessions WHERE accession_number = ?", (code,)).fetchone():
+            return True
+        return False
+
+    def _next_sequence_for_prefix(db, prefix: str, *, lock=False) -> int:
+        """Next free 3-digit sequence for a patient/org case-id prefix."""
+        lock_hint = " WITH (TABLOCKX, HOLDLOCK)" if lock else ""
+        prefix = str(prefix or "").strip().upper()
+        highest = 0
+        patterns = [
+            (f"SELECT case_id AS value FROM cases{lock_hint} WHERE case_id LIKE ?", f"{prefix}%"),
+            ("SELECT accession_number AS value FROM accessions WHERE accession_number LIKE ?", f"{prefix}%"),
+        ]
+        for sql, like in patterns:
+            for row in db.execute(sql, (like,)).fetchall():
+                value = str(row["value"] or "").strip().upper()
+                if not value.startswith(prefix):
+                    continue
+                suffix = value[len(prefix):]
+                if suffix.isdigit():
+                    highest = max(highest, int(suffix))
+        for row in db.execute("SELECT details FROM audit_log WHERE action = 'case.delete'").fetchall():
+            try:
+                value = str(json.loads(row["details"] or "{}").get("case_id") or "").strip().upper()
+            except (TypeError, json.JSONDecodeError):
+                value = ""
+            if value.startswith(prefix):
+                suffix = value[len(prefix):]
+                if suffix.isdigit():
+                    highest = max(highest, int(suffix))
+        return highest + 1
+
     def _compose_case_id(db, user: dict, patient_id: int, *, lock=False) -> str:
         patient = db.execute(
             "SELECT id, patient_identifier FROM patients WHERE id = ?",
@@ -235,20 +273,26 @@ def create_cases_router(
         ).fetchone()
         if not patient:
             raise HTTPException(404, "Patient not found")
-        sequence = next_case_sequence(_existing_case_sequences(db, lock=lock))
         # Prefer PatientID + case sequence when patient already uses the structured pattern.
         ident = str(patient["patient_identifier"] or "").strip().upper()
         if ident and not ident.startswith("PAT-") and re.fullmatch(r"[A-Z0-9]{3,9}\d{3}", ident):
-            return f"{ident}{sequence % 1000:03d}"
-        org_name, branch_name = _org_branch_for_user(db, user)
-        match = re.search(r"(\d{3,})\Z", ident)
-        patient_digits = int(match.group(1)) if match else int(patient_id)
-        return build_structured_case_id(
-            org_name=org_name or "ORG",
-            branch_name=branch_name,
-            patient_id=patient_digits,
-            sequence=sequence,
-        )
+            prefix = ident
+        else:
+            org_name, branch_name = _org_branch_for_user(db, user)
+            match = re.search(r"(\d{3,})\Z", ident)
+            patient_digits = int(match.group(1)) if match else int(patient_id)
+            # Prefix without sequence so we can allocate the next free suffix.
+            org = _short_code(org_name or "ORG", 3)
+            branch = _short_code(branch_name, 3) if branch_name else ""
+            prefix = f"{org}{branch}{patient_digits % 1000:03d}"
+
+        sequence = _next_sequence_for_prefix(db, prefix, lock=lock)
+        for _ in range(1000):
+            case_code = f"{prefix}{sequence % 1000:03d}"
+            if not _case_id_is_taken(db, case_code):
+                return case_code
+            sequence += 1
+        raise HTTPException(409, "Could not allocate a unique case ID for this patient")
 
     def _next_case_id(db, *, lock=False, user=None, patient_id=None):
         if user is not None and patient_id is not None:
@@ -351,16 +395,25 @@ def create_cases_router(
             raise HTTPException(400, "Uploaded file is empty")
         return written
 
-    # WSI extensions handled via OpenSlide (superset of SVS)
-    _WSI_SUFFIXES = {".svs", ".tif", ".tiff"}
+    # Align with Create Case accept list and validate_image_file
+    _WSI_SUFFIXES = {".svs", ".tif", ".tiff", ".ndpi", ".mrxs", ".scn"}
     _RASTER_SUFFIXES = {".jpg", ".jpeg", ".png"}
+    _VOLUME_SUFFIXES = {".dcm", ".dicom", ".nii", ".nii.gz", ".nrrd", ".nhdr"}
+    _ALLOWED_UPLOAD_SUFFIXES = _RASTER_SUFFIXES | _WSI_SUFFIXES | _VOLUME_SUFFIXES
+
+    def _upload_suffix(filename: str | None) -> str:
+        name = Path(filename or "").name.lower()
+        if name.endswith(".nii.gz"):
+            return ".nii.gz"
+        return Path(name).suffix.lower()
 
     async def validate_and_store(upload: UploadFile):
-        suffix = Path(upload.filename or "").suffix.lower()
-        if suffix not in _RASTER_SUFFIXES | _WSI_SUFFIXES:
+        suffix = _upload_suffix(upload.filename)
+        if suffix not in _ALLOWED_UPLOAD_SUFFIXES:
             await upload.close()
-            raise HTTPException(400, "Upload a JPG, PNG, SVS, or TIFF file")
+            raise HTTPException(400, "Upload a JPG, PNG, SVS, TIFF, DCM, or NII file")
         is_wsi = suffix in _WSI_SUFFIXES
+        is_volume = suffix in _VOLUME_SUFFIXES
         if is_wsi and openslide is None:
             await upload.close()
             raise HTTPException(503, "WSI upload requires OpenSlide. Install openslide-python or configure OPENSLIDE_PATH.")
@@ -378,7 +431,7 @@ def create_cases_router(
         filename = f"{uuid4().hex}{suffix}"
         path = stored_path_fn(filename)
         try:
-            await _save_stream(upload, path, WSI_MAX_BYTES if is_wsi else RASTER_MAX_BYTES)
+            await _save_stream(upload, path, WSI_MAX_BYTES if (is_wsi or is_volume) else RASTER_MAX_BYTES)
             validation = validate_image_file(path, openslide)
         except ImageValidationError as exc:
             path.unlink(missing_ok=True)
@@ -583,50 +636,90 @@ def create_cases_router(
         specimen_description: str = Form(""),
         current_user: dict = Depends(get_current_user),
     ):
+        if image is None or not getattr(image, "filename", None):
+            raise HTTPException(
+                status_code=400,
+                detail="Upload at least one slide or imaging file to create a case",
+            )
         creator = (current_user.get("display_name") or current_user.get("username") or "").strip()
-        try:
-            with closing(connect()) as db:
-                if patient_id is not None:
-                    case_code = _compose_case_id(db, current_user, int(patient_id), lock=True)
-                elif case_id.strip():
-                    case_code = _validated_case_id(case_id)
-                else:
-                    case_code = _next_case_id(db, lock=True)
-                columns = {row["name"] for row in db.execute(
-                    "SELECT COLUMN_NAME as name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-                ).fetchall()}
-                if "created_by" in columns:
-                    cursor = db.execute(
-                        """INSERT INTO cases
-                           (case_id, description, filename, file_type, format, width, height, file_size, created_by)
-                           VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL, ?)""",
-                        (case_code, description.strip(), creator),
-                    )
-                else:
-                    cursor = db.execute(
-                        """INSERT INTO cases
-                           (case_id, description, filename, file_type, format, width, height, file_size)
-                           VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL)""",
-                        (case_code, description.strip()),
-                    )
-                db.commit()
-                case_pk = cursor.lastrowid
-        except pyodbc.IntegrityError as exc:
-            raise HTTPException(409, "Case ID already exists") from exc
+        case_pk = None
+        case_code = None
+        last_integrity_error = None
+        for attempt in range(5):
+            try:
+                with closing(connect()) as db:
+                    if patient_id is not None:
+                        case_code = _compose_case_id(db, current_user, int(patient_id), lock=True)
+                    elif case_id.strip():
+                        case_code = _validated_case_id(case_id)
+                        if _case_id_is_taken(db, case_code):
+                            raise HTTPException(409, "Case ID already exists")
+                    else:
+                        case_code = _next_case_id(db, lock=True)
+                    columns = {row["name"] for row in db.execute(
+                        "SELECT COLUMN_NAME as name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+                    ).fetchall()}
+                    if "created_by" in columns:
+                        cursor = db.execute(
+                            """INSERT INTO cases
+                               (case_id, description, filename, file_type, format, width, height, file_size, created_by)
+                               VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL, ?)""",
+                            (case_code, description.strip(), creator),
+                        )
+                    else:
+                        cursor = db.execute(
+                            """INSERT INTO cases
+                               (case_id, description, filename, file_type, format, width, height, file_size)
+                               VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL)""",
+                            (case_code, description.strip()),
+                        )
+                    case_pk = cursor.lastrowid
+                    if patient_id is not None:
+                        from app.services.patient_test_link import ensure_patient_test_for_case
+
+                        ensure_patient_test_for_case(
+                            db,
+                            patient_id=int(patient_id),
+                            case_pk=case_pk,
+                            case_code=case_code,
+                            description=description.strip(),
+                            actor_username=(current_user.get("username") or creator or "system"),
+                        )
+                    db.commit()
+                last_integrity_error = None
+                break
+            except HTTPException:
+                raise
+            except pyodbc.IntegrityError as exc:
+                last_integrity_error = exc
+                case_pk = None
+                # Stale preview IDs / orphaned accessions can collide; allocate again.
+                if patient_id is None:
+                    raise HTTPException(409, "Case ID already exists") from exc
+                continue
+        if last_integrity_error is not None or case_pk is None:
+            raise HTTPException(409, "Case ID already exists") from last_integrity_error
 
         try:
-            if image is not None and image.filename:
-                slide = await add_slide_record(case_pk, image, slide_label, stain, specimen_description)
-                with closing(connect()) as db:
-                    db.execute(
-                        """UPDATE cases SET filename=?, file_type=?, format=?, width=?, height=?, file_size=?
-                           WHERE id=?""",
-                        (slide["filename"], slide["file_type"], slide["format"], slide["width"],
-                         slide["height"], slide["file_size"], case_pk),
-                    )
-                    db.commit()
+            slide = await add_slide_record(case_pk, image, slide_label, stain, specimen_description)
+            with closing(connect()) as db:
+                db.execute(
+                    """UPDATE cases SET filename=?, file_type=?, format=?, width=?, height=?, file_size=?
+                       WHERE id=?""",
+                    (slide["filename"], slide["file_type"], slide["format"], slide["width"],
+                     slide["height"], slide["file_size"], case_pk),
+                )
+                db.commit()
         except Exception:
             with closing(connect()) as db:
+                try:
+                    db.execute(
+                        "DELETE FROM patient_test_results WHERE test_id IN (SELECT id FROM patient_tests WHERE case_id=?)",
+                        (case_pk,),
+                    )
+                    db.execute("DELETE FROM patient_tests WHERE case_id = ?", (case_pk,))
+                except Exception:
+                    pass
                 db.execute("DELETE FROM cases WHERE id = ?", (case_pk,))
                 db.commit()
             raise
@@ -730,6 +823,14 @@ def create_cases_router(
             db.execute("UPDATE accessions SET case_id = NULL WHERE case_id = ?", (case_pk,))
             db.execute("UPDATE ingestion_jobs SET matched_case_id = NULL WHERE matched_case_id = ?", (case_pk,))
             db.execute("UPDATE reconciliation_items SET resolved_case_id = NULL WHERE resolved_case_id = ?", (case_pk,))
+            try:
+                db.execute(
+                    "DELETE FROM patient_test_results WHERE test_id IN (SELECT id FROM patient_tests WHERE case_id=?)",
+                    (case_pk,),
+                )
+                db.execute("DELETE FROM patient_tests WHERE case_id = ?", (case_pk,))
+            except Exception:
+                pass
             db.execute("DELETE FROM cases WHERE id = ?", (case_pk,))
             db.commit()
 

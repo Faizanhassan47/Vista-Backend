@@ -13,7 +13,7 @@ from uuid import uuid4
 import pyodbc
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Response
 from fastapi.responses import FileResponse
-from fpdf import FPDF
+from app.services.export import export
 from app.services.object_storage import delete_case_file, relocate_case_file
 from pydantic import BaseModel, Field, field_validator
 
@@ -50,11 +50,12 @@ def _valid_cnic(value):
 
 
 DDL = [
-    '''DECLARE @external_constraint SYSNAME, @external_sql NVARCHAR(4000); SELECT TOP (1) @external_constraint=kc.name FROM sys.key_constraints kc JOIN sys.index_columns ic ON ic.object_id=kc.parent_object_id AND ic.index_id=kc.unique_index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE kc.parent_object_id=OBJECT_ID('patients') AND kc.type='UQ' GROUP BY kc.name HAVING COUNT(*)=1 AND MAX(c.name)='external_id'; IF @external_constraint IS NOT NULL BEGIN SET @external_sql=N'ALTER TABLE patients DROP CONSTRAINT ' + QUOTENAME(@external_constraint); EXEC sp_executesql @external_sql; END''',
-    '''IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='UQ_patients_external' AND object_id=OBJECT_ID('patients')) CREATE UNIQUE INDEX UQ_patients_external ON patients(external_id) WHERE external_id IS NOT NULL''',
+    "IF COL_LENGTH('patients','external_id') IS NULL ALTER TABLE patients ADD external_id VARCHAR(255) NULL",
     "IF COL_LENGTH('patients','cnic') IS NULL ALTER TABLE patients ADD cnic CHAR(13) NULL",
     "IF COL_LENGTH('patients','patient_identifier') IS NULL ALTER TABLE patients ADD patient_identifier VARCHAR(64) NULL",
     "IF COL_LENGTH('patients','medical_record_number') IS NULL ALTER TABLE patients ADD medical_record_number VARCHAR(120) NULL",
+    '''DECLARE @external_constraint SYSNAME, @external_sql NVARCHAR(4000); SELECT TOP (1) @external_constraint=kc.name FROM sys.key_constraints kc JOIN sys.index_columns ic ON ic.object_id=kc.parent_object_id AND ic.index_id=kc.unique_index_id JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE kc.parent_object_id=OBJECT_ID('patients') AND kc.type='UQ' GROUP BY kc.name HAVING COUNT(*)=1 AND MAX(c.name)='external_id'; IF @external_constraint IS NOT NULL BEGIN SET @external_sql=N'ALTER TABLE patients DROP CONSTRAINT ' + QUOTENAME(@external_constraint); EXEC sp_executesql @external_sql; END''',
+    '''IF COL_LENGTH('patients','external_id') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='UQ_patients_external' AND object_id=OBJECT_ID('patients')) CREATE UNIQUE INDEX UQ_patients_external ON patients(external_id) WHERE external_id IS NOT NULL''',
     "IF COL_LENGTH('patients','first_name') IS NULL ALTER TABLE patients ADD first_name NVARCHAR(120) NULL",
     "IF COL_LENGTH('patients','middle_name') IS NULL ALTER TABLE patients ADD middle_name NVARCHAR(120) NULL",
     "IF COL_LENGTH('patients','last_name') IS NULL ALTER TABLE patients ADD last_name NVARCHAR(120) NULL",
@@ -399,202 +400,6 @@ def allocate_patient_identifier(db, user: dict) -> str:
     return build_structured_patient_id(org_name=org_name or "ORG", branch_name=branch_name, sequence=sequence)
 
 
-def _pdf_text(value):
-    return str(value or "").replace("\r\n", "\n").encode("latin-1", "replace").decode("latin-1")
-
-
-def _format_pdf_date(value, date_only=False):
-    if value in (None, ""):
-        return "Not recorded"
-    if isinstance(value, datetime):
-        return value.strftime("%b %d, %Y %H:%M") if not date_only else value.strftime("%b %d, %Y")
-    if isinstance(value, date):
-        return value.strftime("%b %d, %Y")
-    text = str(value)
-    try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return parsed.strftime("%b %d, %Y %H:%M") if not date_only else parsed.strftime("%b %d, %Y")
-    except ValueError:
-        return text
-
-
-def _format_history_values(value):
-    if value in (None, "", [], {}):
-        return "None recorded"
-    if isinstance(value, list):
-        parts = [str(item).strip() for item in value if str(item).strip()]
-        return ", ".join(parts) if parts else "None recorded"
-    if isinstance(value, dict):
-        parts = [f"{key}: {val}" for key, val in value.items() if val not in (None, "")]
-        return "; ".join(parts) if parts else "None recorded"
-    return str(value)
-
-
-def _build_patient_pdf(data, exported_by: str) -> bytes:
-    patient = data.get("patient") or {}
-    summary = data.get("summary") or {}
-    medical = data.get("medical_history") or {}
-    history = medical.get("history") or {}
-    cases = data.get("case_history") or data.get("recent_cases") or []
-    reports = data.get("reports") or []
-    slides = data.get("slides") or []
-    tests = data.get("test_history") or []
-    notes = data.get("clinical_notes") or []
-
-    pdf = FPDF(format="A4", unit="mm")
-    pdf.set_auto_page_break(auto=True, margin=16)
-    pdf.set_margins(12, 12, 12)
-    pdf.add_page()
-    page_width = pdf.w - pdf.l_margin - pdf.r_margin
-    light_blue = (228, 239, 248)
-    medium_blue = (47, 111, 162)
-    dark_blue = (19, 60, 104)
-    border_blue = (159, 191, 218)
-
-    def line_break(height=4):
-        pdf.ln(height)
-
-    def section(title, content, emphasized=False):
-        if pdf.get_y() > 250:
-            pdf.add_page()
-        pdf.set_fill_color(*(medium_blue if emphasized else light_blue))
-        pdf.set_text_color(*(255, 255, 255) if emphasized else dark_blue)
-        pdf.set_draw_color(*border_blue)
-        pdf.set_font("helvetica", "B", 10.5)
-        pdf.cell(page_width, 7, _pdf_text(title), border=1, ln=True, fill=True)
-        start_y = pdf.get_y()
-        pdf.set_text_color(48, 68, 88)
-        pdf.set_font("helvetica", "", 9.5)
-        pdf.multi_cell(page_width, 5, _pdf_text(content or "Not recorded."), border=0)
-        end_y = pdf.get_y()
-        pdf.rect(pdf.l_margin, start_y, page_width, max(11, end_y - start_y), style="D")
-        if end_y - start_y < 11:
-            pdf.set_y(start_y + 11)
-        line_break(3)
-
-    def kv_block(title, rows):
-        if pdf.get_y() > 245:
-            pdf.add_page()
-        pdf.set_fill_color(*light_blue)
-        pdf.set_text_color(*dark_blue)
-        pdf.set_draw_color(*border_blue)
-        pdf.set_font("helvetica", "B", 10.5)
-        pdf.cell(page_width, 7, _pdf_text(title), border=1, ln=True, fill=True)
-        top = pdf.get_y()
-        pdf.set_font("helvetica", "", 8.5)
-        for index, (label, value) in enumerate(rows):
-            y = top + index * 6.5
-            pdf.set_xy(pdf.l_margin + 4, y)
-            pdf.set_text_color(100, 125, 151)
-            pdf.cell(42, 5, f"{label}:")
-            pdf.set_text_color(48, 68, 88)
-            pdf.set_font("helvetica", "B", 8.5)
-            pdf.cell(page_width - 50, 5, _pdf_text(value or "Not recorded"))
-            pdf.set_font("helvetica", "", 8.5)
-        height = max(11, len(rows) * 6.5 + 2)
-        pdf.rect(pdf.l_margin, top, page_width, height, style="D")
-        pdf.set_y(top + height + 3)
-
-    pdf.set_text_color(*dark_blue)
-    pdf.set_font("helvetica", "B", 18)
-    pdf.cell(page_width, 10, "Patient Profile Export", ln=True)
-    pdf.set_font("helvetica", "", 9)
-    pdf.set_text_color(100, 125, 151)
-    pdf.cell(page_width, 5, "Digital Pathology Image Management System", ln=True)
-    pdf.cell(page_width, 5, f"Exported {_format_pdf_date(datetime.now(timezone.utc))} by {_pdf_text(exported_by)}", ln=True)
-    line_break(4)
-
-    age = patient.get("age")
-    dob_text = _format_pdf_date(patient.get("date_of_birth"), date_only=True)
-    if age is not None:
-        dob_text = f"{dob_text} ({age} years)"
-
-    kv_block("Patient identifiers", [
-        ("Name", patient.get("display_label")),
-        ("Patient ID", patient.get("patient_identifier")),
-        ("CNIC", patient.get("cnic")),
-        ("MRN", patient.get("medical_record_number")),
-        ("Status", patient.get("status")),
-    ])
-    kv_block("Demographics", [
-        ("Date of birth", dob_text),
-        ("Gender", patient.get("sex")),
-        ("Blood group", patient.get("blood_group")),
-        ("Phone", patient.get("phone")),
-        ("Address", patient.get("address")),
-    ])
-    kv_block("Summary metrics", [
-        ("Total patient cases", summary.get("total_cases", 0)),
-        ("Completed cases", summary.get("completed_cases", 0)),
-        ("Finalized reports", summary.get("total_finalized_reports", 0)),
-        ("Digital slides", summary.get("total_slides", 0)),
-        ("Ordered tests", summary.get("total_tests", 0)),
-    ])
-
-    history_lines = [
-        f"Allergies: {_format_history_values(history.get('allergies'))}",
-        f"Chronic conditions: {_format_history_values(history.get('chronicConditions'))}",
-        f"Previous surgeries: {_format_history_values(history.get('surgicalHistory'))}",
-        f"Current medications: {_format_history_values(history.get('medications'))}",
-        f"Family history: {_format_history_values(history.get('familyHistory'))}",
-        f"Revision: {medical.get('revision_number', 0)}",
-    ]
-    section("Important medical history", "\n".join(history_lines))
-
-    if cases:
-        case_lines = [
-            f"{item.get('case_id') or item.get('id')} - {item.get('status') or 'Unknown'}"
-            f" | Accession: {item.get('accession_number') or 'N/A'}"
-            f" | {_format_pdf_date(item.get('created_at'))}"
-            for item in cases
-        ]
-        section("Case history", "\n".join(case_lines))
-    else:
-        section("Case history", "No cases linked to this patient.")
-
-    if tests:
-        test_lines = [
-            f"{item.get('test_identifier') or item.get('id')}: {item.get('test_name') or 'Unnamed test'}"
-            f" - {item.get('status') or 'Unknown'}"
-            for item in tests
-        ]
-        section("Test history", "\n".join(test_lines))
-
-    if reports:
-        report_lines = [
-            f"Report #{item.get('id')} (v{item.get('version')}) - {item.get('status') or 'Unknown'}"
-            f" | Case {item.get('case_id')}"
-            f" | {_format_pdf_date(item.get('finalized_at') or item.get('created_at'))}"
-            for item in reports
-        ]
-        section("Reports", "\n".join(report_lines))
-
-    if slides:
-        slide_lines = [
-            f"Slide #{item.get('id')}: {item.get('label') or 'Unlabeled'}"
-            f" | {item.get('stain') or 'Stain N/A'}"
-            f" | {item.get('file_type') or item.get('format') or 'File'}"
-            f" | QC: {item.get('qc_status') or 'N/A'}"
-            for item in slides
-        ]
-        section("Digital slides", "\n".join(slide_lines))
-
-    if notes:
-        note_lines = [
-            f"{_format_pdf_date(item.get('created_at'))}: {item.get('note_text') or item.get('content') or item.get('body') or 'Note'}"
-            for item in notes
-        ]
-        section("Clinical notes", "\n".join(note_lines))
-
-    pdf.set_draw_color(*dark_blue)
-    pdf.line(pdf.l_margin, pdf.get_y() + 2, pdf.l_margin + page_width, pdf.get_y() + 2)
-    pdf.ln(5)
-    pdf.set_font("helvetica", "I", 7.5)
-    pdf.set_text_color(75, 95, 115)
-    pdf.cell(page_width, 5, "Confidential Medical Record - Intended for authorized clinical use only.")
-    return bytes(pdf.output())
-
-
 def _page(page: int, page_size: int):
     return (page - 1) * page_size
 
@@ -934,6 +739,21 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
                         accession_id=db.execute("INSERT INTO accessions (case_id,patient_id,accession_number,order_id,priority) VALUES (?,?,?,?,?)", (item.case_id,patient_id,item.accession_number,item.order_id,item.priority)).lastrowid
                     except pyodbc.IntegrityError as exc:
                         raise HTTPException(409, "Accession number is already used") from exc
+            case_meta = db.execute(
+                "SELECT case_id, description FROM cases WHERE id=?",
+                (item.case_id,),
+            ).fetchone()
+            if case_meta:
+                from app.services.patient_test_link import ensure_patient_test_for_case
+
+                ensure_patient_test_for_case(
+                    db,
+                    patient_id=patient_id,
+                    case_pk=item.case_id,
+                    case_code=case_meta["case_id"],
+                    description=case_meta["description"] or "",
+                    actor_username=user["username"],
+                )
             audit(db,user["username"],"patient.case.link","patient",patient_id,json.dumps({"case_id":item.case_id,"accession_id":accession_id})); db.commit()
             patient = db.execute("SELECT cnic, display_label FROM patients WHERE id=?", (patient_id,)).fetchone()
             slides = db.execute("SELECT filename FROM slides WHERE case_id=? AND filename IS NOT NULL", (item.case_id,)).fetchall()
@@ -956,7 +776,9 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.get("/{patient_id}/cases")
     def patient_cases(patient_id: int, search: str="", status: str|None=None, date_from: date|None=None, date_to: date|None=None, page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=100), _=Depends(require_roles(READ_ROLES))):
         clauses=["a.patient_id=?","a.case_id IS NOT NULL"]; params=[patient_id]
-        if search: clauses.append("(c.case_id LIKE ? OR a.accession_number LIKE ?)"); params.extend([f"%{search}%"]*2)
+        if search:
+            clauses.append("(c.case_id LIKE ? OR c.description LIKE ? OR c.filename LIKE ? OR a.accession_number LIKE ?)")
+            params.extend([f"%{search}%"] * 4)
         if status: clauses.append("c.status=?"); params.append(status)
         if date_from: clauses.append("c.created_at>=?"); params.append(date_from)
         if date_to: clauses.append("c.created_at<DATEADD(day,1,?)"); params.append(date_to)
@@ -977,7 +799,18 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     def tests(patient_id:int,page:int=Query(1,ge=1),page_size:int=Query(25,ge=1,le=100),_=Depends(require_roles(READ_ROLES))):
         with connect() as db:
             _patient_or_404(db,patient_id); total=db.execute("SELECT COUNT(*) count FROM patient_tests WHERE patient_id=?",(patient_id,)).fetchone()["count"]
-            rows=db.execute("SELECT * FROM patient_tests WHERE patient_id=? ORDER BY COALESCE(result_date,order_date,created_at) DESC,id DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",(patient_id,_page(page,page_size),page_size)).fetchall()
+            rows=db.execute(
+                """
+                SELECT t.*, c.case_id AS case_number, p.patient_identifier
+                FROM patient_tests t
+                LEFT JOIN cases c ON c.id = t.case_id
+                LEFT JOIN patients p ON p.id = t.patient_id
+                WHERE t.patient_id=?
+                ORDER BY COALESCE(t.result_date,t.order_date,t.created_at) DESC, t.id DESC
+                OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
+                """,
+                (patient_id, _page(page, page_size), page_size),
+            ).fetchall()
             items=[]
             for row in rows:
                 item=dict(row); item["provenance"]=_json(item.pop("provenance_json",None)); item["results"]=[{**dict(r),"structured_result":_json(r["result_json"]) if r["result_json"] else None} for r in db.execute("SELECT * FROM patient_test_results WHERE test_id=? ORDER BY id",(row["id"],)).fetchall()]; items.append(item)
@@ -1069,7 +902,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             _patient_or_404(db,patient_id)
             if case_id and not db.execute("SELECT 1 ok FROM accessions WHERE patient_id=? AND case_id=?",(patient_id,case_id)).fetchone(): raise HTTPException(400,"Case is not linked to this patient")
             # Malware scanning check: Detect suspicious signatures (EICAR test or executable signatures)
-            is_malware = b"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*" in data or data.startswith(b"MZ")
+            is_malware = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*" in data or data.startswith(b"MZ")
             scan_status = "Quarantined" if is_malware else "Clean"
             quarantine_reason = "Malware signature or suspicious executable pattern detected" if is_malware else None
 
@@ -1142,7 +975,15 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
           (SELECT COUNT(*) FROM patient_tests WHERE patient_id=?) total_tests,
           (SELECT COUNT(*) FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? AND r.status='Finalized') total_finalized_reports,
           (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*5).fetchone()
-        recent_cases=db.execute("SELECT TOP 5 c.id,c.case_id,c.status,c.created_at,a.accession_number FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at DESC",(patient_id,)).fetchall()
+        recent_cases=db.execute(
+            """SELECT TOP 5 c.id, c.case_id, c.description, c.filename, c.created_at, c.file_type, c.format,
+                      c.width, c.height, c.file_size, c.status, c.reviewer, c.created_by
+               FROM accessions a
+               JOIN cases c ON c.id = a.case_id
+               WHERE a.patient_id = ?
+               ORDER BY c.created_at DESC""",
+            (patient_id,),
+        ).fetchall()
         recent_tests=db.execute("SELECT TOP 5 id,test_identifier,test_name,status,COALESCE(result_date,order_date,created_at) event_at FROM patient_tests WHERE patient_id=? ORDER BY event_at DESC",(patient_id,)).fetchall()
         recent_reports=db.execute("SELECT TOP 5 r.id,r.case_id,r.version,r.status,r.reviewer_name,r.created_at,r.finalized_at FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.created_at DESC",(patient_id,)).fetchall()
         recent_timeline=[dict(x) for x in db.execute(f"SELECT TOP 8 * FROM ({timeline_source()}) patient_events ORDER BY event_at DESC,record_id DESC",(patient_id,)*8).fetchall()]
@@ -1160,18 +1001,40 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             "provenance": {"system": "Digital Pathology Image Management System", "exported_by": username},
         })
         data["case_history"] = [dict(x) for x in db.execute(
-            "SELECT c.id,c.case_id,c.status,c.created_at,a.accession_number,a.order_id FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? ORDER BY c.created_at",
+            """SELECT c.id, c.case_id, c.description, c.filename, c.created_at, c.file_type, c.format,
+                      c.width, c.height, c.file_size, c.status, c.reviewer, c.created_by
+               FROM accessions a
+               JOIN cases c ON c.id = a.case_id
+               WHERE a.patient_id = ?
+               ORDER BY c.created_at, c.id""",
             (patient_id,),
         ).fetchall()]
         data["test_history"] = [dict(x) for x in db.execute(
-            "SELECT * FROM patient_tests WHERE patient_id=? ORDER BY id", (patient_id,)
+            """SELECT t.*, c.case_id AS case_number, p.patient_identifier
+               FROM patient_tests t
+               LEFT JOIN cases c ON c.id = t.case_id
+               LEFT JOIN patients p ON p.id = t.patient_id
+               WHERE t.patient_id = ?
+               ORDER BY t.id""",
+            (patient_id,),
         ).fetchall()]
         data["reports"] = [dict(x) for x in db.execute(
-            "SELECT r.* FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.id",
+            """SELECT r.*, c.case_id AS case_number
+               FROM reports r
+               JOIN cases c ON c.id = r.case_id
+               JOIN accessions a ON a.case_id = r.case_id
+               WHERE a.patient_id = ?
+               ORDER BY r.id""",
             (patient_id,),
         ).fetchall()]
         data["slides"] = [dict(x) for x in db.execute(
-            "SELECT s.id,s.case_id,s.label,s.stain,s.filename,s.file_type,s.format,s.created_at,s.qc_status FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=? ORDER BY s.id",
+            """SELECT s.id, s.case_id, c.case_id AS case_number, s.label, s.stain, s.filename,
+                      s.file_type, s.format, s.created_at, s.qc_status
+               FROM slides s
+               JOIN cases c ON c.id = s.case_id
+               JOIN accessions a ON a.case_id = s.case_id
+               WHERE a.patient_id = ?
+               ORDER BY s.id""",
             (patient_id,),
         ).fetchall()]
         data["clinical_notes"] = [dict(x) for x in db.execute(
@@ -1196,13 +1059,11 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         with connect() as db:
             data = _export_patient_payload(db, patient_id, user["username"])
             audit(db,user["username"],"patient.export.pdf","patient",patient_id); db.commit()
-        identifier = (data.get("patient") or {}).get("patient_identifier") or f"patient_{patient_id}"
-        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(identifier))
-        output = _build_patient_pdf(data, user["username"])
+        output, filename = export("patient", data, exported_by=user["username"])
         return Response(
             content=output,
             media_type="application/pdf",
-            headers={"Content-Disposition": f"attachment; filename={safe_name}_profile.pdf"},
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
         )
 
     @router.post("/import")

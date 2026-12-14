@@ -5,41 +5,18 @@ Endpoints for managing draft, finalized, PDF, HTML, and CSV pathology reports.
 
 from contextlib import closing
 import csv
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 import html
 from io import StringIO
 import json
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from fpdf import FPDF
 from pydantic import BaseModel, Field
 
 from app.core.security import ADMIN_ROLES, CLINICAL_READ_ROLES, ROLE_PATHOLOGIST
 from app.services.ai_evidence_service import list_verified_findings_for_case
-
-
-def _pdf_text(value):
-    """Keep user-provided report text safe for FPDF's core Latin-1 fonts."""
-    return str(value or "").replace("\r\n", "\n").encode("latin-1", "replace").decode("latin-1")
-
-
-def _format_pdf_date(value):
-    if not value:
-        return "Not recorded"
-    if isinstance(value, str):
-        try:
-            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return _pdf_text(value)
-    return value.strftime("%d %b %Y")
-
-
-def _patient_age(date_of_birth, at_date=None):
-    if not isinstance(date_of_birth, date):
-        return "Not recorded"
-    reference = (at_date.date() if isinstance(at_date, datetime) else at_date) or date.today()
-    return str(reference.year - date_of_birth.year - ((reference.month, reference.day) < (date_of_birth.month, date_of_birth.day)))
+from app.services.export import export
 
 
 class ReportFindingCreate(BaseModel):
@@ -307,135 +284,22 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 (report_id,),
             ).fetchall()
 
-        pdf = FPDF(format="A4", unit="mm")
-        pdf.set_auto_page_break(auto=True, margin=16)
-        pdf.set_margins(12, 12, 12)
-        pdf.add_page()
-        page_width = pdf.w - pdf.l_margin - pdf.r_margin
-        light_blue = (228, 239, 248)
-        medium_blue = (47, 111, 162)
-        dark_blue = (19, 60, 104)
-        border_blue = (159, 191, 218)
-
-        def line_break(height=4):
-            pdf.ln(height)
-
-        def section(title, content, emphasized=False):
-            if pdf.get_y() > 250:
-                pdf.add_page()
-            pdf.set_fill_color(*(medium_blue if emphasized else light_blue))
-            pdf.set_text_color(*(255, 255, 255) if emphasized else dark_blue)
-            pdf.set_draw_color(*border_blue)
-            pdf.set_font("helvetica", "B", 10.5)
-            pdf.cell(page_width, 7, _pdf_text(title), border=1, ln=True, fill=True)
-            start_y = pdf.get_y()
-            pdf.set_text_color(48, 68, 88)
-            pdf.set_font("helvetica", "", 9.5)
-            pdf.multi_cell(page_width, 5, _pdf_text(content or "Not recorded."), border=0)
-            end_y = pdf.get_y()
-            pdf.rect(pdf.l_margin, start_y, page_width, max(11, end_y - start_y), style="D")
-            if end_y - start_y < 11:
-                pdf.set_y(start_y + 11)
-            line_break(3)
-
-        pdf.set_text_color(*dark_blue)
-        pdf.set_font("helvetica", "B", 19)
-        pdf.cell(68, 12, "HELLO LICA", ln=0)
-        pdf.set_font("helvetica", "", 8)
-        pdf.set_xy(pdf.l_margin, pdf.get_y() + 8)
-        pdf.cell(68, 5, "Digital Pathology Laboratory")
-        pdf.set_xy(pdf.l_margin + 74, 13)
-        pdf.set_font("helvetica", "B", 16)
-        pdf.cell(76, 9, "Surgical Pathology Report", align="C")
-        pdf.set_xy(pdf.l_margin + 74, 23)
-        pdf.set_font("helvetica", "", 8)
-        pdf.set_text_color(100, 125, 151)
-        pdf.cell(76, 5, "Precision Pathology | Digital Intelligence | Better Care", align="C")
-        pdf.set_text_color(48, 68, 88)
-        header_details_x = pdf.l_margin + 132
-        pdf.set_xy(header_details_x, 12)
-        pdf.set_font("helvetica", "", 8.5)
-        report_number = f"REP-{datetime.now(timezone.utc).year}-{report['id']:04d}"
-        header_rows = (("Report No.", report_number), ("Case No.", case['case_id']), ("Report Date", _format_pdf_date(report['finalized_at'] or report['created_at'])), ("Status", report['status']))
-        for label, value in header_rows:
-            pdf.cell(20, 5, f"{label}:")
-            pdf.set_font("helvetica", "B", 8.5)
-            pdf.cell(34, 5, _pdf_text(value), ln=True)
-            pdf.set_x(header_details_x)
-            pdf.set_font("helvetica", "", 8.5)
-        pdf.set_y(39)
-
-        pdf.set_fill_color(*light_blue)
-        pdf.set_text_color(*dark_blue)
-        pdf.set_font("helvetica", "B", 10.5)
-        pdf.cell(page_width, 7, "Patient / Case Information", border=1, ln=True, fill=True)
-        info_top = pdf.get_y()
-        left_x = pdf.l_margin
-        mid_x = left_x + (page_width / 2)
-        report_date = report['finalized_at'] or report['created_at']
-        left_rows = (("Patient Name", case['patient_name'] or "Not recorded"), ("Patient ID / MRN", case['patient_identifier'] or case['medical_record_number'] or "Not recorded"), ("Age / Sex", f"{_patient_age(case['date_of_birth'], report_date)} years / {case['sex'] or 'Not recorded'}"), ("Accession No.", case['accession_number'] or case['case_id']))
-        right_rows = (("Specimen Type", ", ".join(str(s['specimen_type']) for s in specimens if s['specimen_type']) or "Not recorded"), ("Collection Date", _format_pdf_date(case['accession_created_at'] or case['created_at'])), ("Reported Date", _format_pdf_date(report['finalized_at'] or report['created_at'])), ("Pathologist", report['reviewer_name'] or case['reviewer'] or "Not assigned"))
-        pdf.set_font("helvetica", "", 8.5)
-        for index in range(4):
-            y = info_top + index * 6.5
-            pdf.set_xy(left_x + 4, y); pdf.set_font("helvetica", "", 8.5); pdf.cell(32, 5, f"{left_rows[index][0]}:")
-            pdf.set_font("helvetica", "B", 8.5); pdf.cell(55, 5, _pdf_text(left_rows[index][1]))
-            pdf.set_xy(mid_x + 4, y); pdf.set_font("helvetica", "", 8.5); pdf.cell(30, 5, f"{right_rows[index][0]}:")
-            pdf.set_font("helvetica", "B", 8.5); pdf.cell(55, 5, _pdf_text(right_rows[index][1]))
-        pdf.set_draw_color(*border_blue)
-        pdf.rect(left_x, info_top, page_width, 29, style="D")
-        pdf.line(mid_x, info_top, mid_x, info_top + 29)
-        pdf.set_y(info_top + 33)
-
-        specimen_text = report['specimen_clinical'] or "\n".join(filter(None, [f"{item['specimen_code']}: {item['description'] or item['specimen_type'] or ''}" for item in specimens]))
-        section("Clinical History / Specimen Submitted", specimen_text)
-        slide_lines = []
-        for slide in slides:
-            details = f": {slide['specimen_description']}" if slide['specimen_description'] else ""
-            slide_lines.append(f"{slide['label']} - {slide['stain'] or 'Stain not recorded'}{details}")
-        slide_summary = "\n".join(slide_lines)
-        section("Digital Slides Reviewed", slide_summary or "No digital slides linked to this case.")
-        section("Gross Description", report['gross_description'])
-        section("Microscopic Description", report['microscopic_findings'])
-        section("Final Diagnosis", report['diagnosis'], emphasized=True)
-        section("Special Studies / IHC / Biomarkers", report['comments'])
-
-        if findings:
-            finding_text = []
-            for index, finding in enumerate(findings, 1):
-                links = []
-                if finding['slide_id']:
-                    links.append(f"Slide: {finding['slide_label'] or finding['slide_id']}")
-                if finding['annotation_id']:
-                    source = f" ({finding['annotation_source_type']})" if finding['annotation_source_type'] else ""
-                    links.append(f"Annotation: {finding['annotation_label'] or finding['annotation_id']}{source}")
-                suffix = f" [{'; '.join(links)}]" if links else ""
-                finding_text.append(f"{index}. {finding['text'] or 'Finding not described.'}{suffix}")
-            section("Linked Findings and Supporting Annotations", "\n".join(finding_text))
-
-        ai_summary = "No AI-assisted annotations were linked to this report."
-        ai_labels = [f['annotation_label'] for f in findings if f['annotation_source_type'] and 'ai' in f['annotation_source_type'].lower() and f['annotation_label']]
-        if ai_labels:
-            ai_summary = f"AI-assisted annotations included: {', '.join(ai_labels)}. These findings are supportive and require pathologist review and clinical correlation."
-        section("AI-Assisted Review Summary", ai_summary)
-
-        pdf.set_draw_color(*dark_blue)
-        pdf.line(pdf.l_margin, pdf.get_y() + 2, pdf.l_margin + page_width, pdf.get_y() + 2)
-        pdf.ln(5)
-        pdf.set_font("helvetica", "B", 10)
-        pdf.set_text_color(*dark_blue)
-        pdf.cell(page_width, 6, "Report Sign-off", ln=True)
-        pdf.set_font("helvetica", "", 8.5)
-        pdf.cell(page_width / 2, 6, f"Reviewing Pathologist: {_pdf_text(report['reviewer_name'] or case['reviewer'] or 'Not assigned')}")
-        pdf.cell(page_width / 2, 6, f"Verification status: {_pdf_text(report['status'])}", ln=True)
-        pdf.set_font("helvetica", "I", 7.5)
-        pdf.set_text_color(75, 95, 115)
-        pdf.cell(page_width, 5, "Confidential Medical Record - Intended for authorized clinical use only.")
-
-        output = bytes(pdf.output())
-        return Response(content=output, media_type="application/pdf", headers={
-            "Content-Disposition": f"attachment; filename=report_{case['case_id']}_v{report['version']}.pdf"
-        })
+        output, filename = export(
+            "report",
+            {
+                "report": dict(report),
+                "case": dict(case),
+                "specimens": [dict(item) for item in specimens],
+                "slides": [dict(item) for item in slides],
+                "findings": [dict(item) for item in findings],
+            },
+            exported_by=current_user.get("username") or "",
+        )
+        return Response(
+            content=output,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
 
     @router.get("/api/reports/{report_id}/csv", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
     def export_report_csv(report_id: int, current_user: dict = Depends(get_current_user)):
