@@ -44,8 +44,8 @@ class UserCreate(BaseModel):
     display_name: str
     password: str
     role: str
-    org_num: int
-    branch_num: int
+    org_num: int | None = None
+    branch_num: int | None = None
 
 
 class UserStatusUpdate(BaseModel):
@@ -178,10 +178,42 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             max_age=access_max_age,
             path="/",
         )
+        org_num = current_user.get("org_num")
+        branch_num = current_user.get("branch_num")
+        organization_name = None
+        branch_name = None
+        with closing(connect()) as db:
+            if org_num is not None:
+                org_row = db.execute(
+                    """
+                    SELECT organization_name
+                    FROM organization
+                    WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0
+                    """,
+                    (org_num,),
+                ).fetchone()
+                if org_row:
+                    organization_name = org_row["organization_name"]
+            if branch_num is not None:
+                branch_row = db.execute(
+                    """
+                    SELECT branch_name
+                    FROM organization_branches
+                    WHERE branch_number = ? AND ISNULL(is_deleted, 0) = 0
+                    """,
+                    (branch_num,),
+                ).fetchone()
+                if branch_row:
+                    branch_name = branch_row["branch_name"]
         return {
+            "id": current_user.get("id"),
             "username": current_user["username"],
             "role": current_user["role"],
             "display_name": current_user["display_name"],
+            "org_num": org_num,
+            "branch_num": branch_num,
+            "organization_name": organization_name,
+            "branch_name": branch_name,
         }
 
     # --- User Management Endpoints (Admin Only) ---
@@ -222,18 +254,30 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
             )
         validate_password(user.password)
         with closing(connect()) as db:
-            org = db.execute(
-                "SELECT organization_number FROM organization WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0",
-                (user.org_num,),
-            ).fetchone()
-            if not org:
-                raise HTTPException(status_code=400, detail="Organization number is required and must exist")
-            branch = db.execute(
-                "SELECT branch_number FROM organization_branches WHERE branch_number = ? AND organization_number = ? AND ISNULL(is_deleted, 0) = 0",
-                (user.branch_num, user.org_num),
-            ).fetchone()
-            if not branch:
-                raise HTTPException(status_code=400, detail="Branch number must belong to the selected organization")
+            # Super Administrators are global and are not tied to an organization/branch.
+            org_num = None if user.role == "Super Administrator" else user.org_num
+            branch_num = None if user.role == "Super Administrator" else user.branch_num
+            if current_user.get("role") == "System Administrator" and not is_super_admin(current_user):
+                # System Administrators can only create users in their own org/branch.
+                org_num = current_user.get("org_num")
+                branch_num = current_user.get("branch_num")
+                if org_num is None or branch_num is None:
+                    raise HTTPException(status_code=400, detail="Your account must have an organization and branch before creating users")
+            if user.role != "Super Administrator":
+                if org_num is None or branch_num is None:
+                    raise HTTPException(status_code=400, detail="Organization and branch are required for this role")
+                org = db.execute(
+                    "SELECT organization_number FROM organization WHERE organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+                    (org_num,),
+                ).fetchone()
+                if not org:
+                    raise HTTPException(status_code=400, detail="Organization number is required and must exist")
+                branch = db.execute(
+                    "SELECT branch_number FROM organization_branches WHERE branch_number = ? AND organization_number = ? AND ISNULL(is_deleted, 0) = 0",
+                    (branch_num, org_num),
+                ).fetchone()
+                if not branch:
+                    raise HTTPException(status_code=400, detail="Branch number must belong to the selected organization")
             if user.role == "Super Administrator":
                 count = db.execute("SELECT COUNT(*) AS count FROM users WITH (UPDLOCK,HOLDLOCK) WHERE role='Super Administrator' AND ISNULL(is_deleted, 0) = 0").fetchone()["count"]
                 if count >= 2:
@@ -255,7 +299,7 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
                         INSERT INTO users (id, username, display_name, role, password_hash, org_num, branch_num)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (next_id, user.username, user.display_name, user.role, hashed, user.org_num, user.branch_num),
+                        (next_id, user.username, user.display_name, user.role, hashed, org_num, branch_num),
                     )
                 finally:
                     db.execute("SET IDENTITY_INSERT users OFF")
@@ -267,8 +311,8 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
                     "username": user.username,
                     "display_name": user.display_name,
                     "role": user.role,
-                    "org_num": user.org_num,
-                    "branch_num": user.branch_num,
+                    "org_num": org_num,
+                    "branch_num": branch_num,
                 }
             except HTTPException:
                 raise

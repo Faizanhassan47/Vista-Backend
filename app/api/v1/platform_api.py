@@ -1061,6 +1061,22 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
             db.execute('UPDATE accessions SET case_id=NULL WHERE case_id=?',(case_id,))
             db.execute('UPDATE ingestion_jobs SET matched_case_id=NULL WHERE matched_case_id=?',(case_id,))
             db.execute('UPDATE reconciliation_items SET resolved_case_id=NULL WHERE resolved_case_id=?',(case_id,))
+            try:
+                db.execute(
+                    'DELETE FROM patient_test_results WHERE test_id IN (SELECT id FROM patient_tests WHERE case_id=?)',
+                    (case_id,),
+                )
+                db.execute('DELETE FROM patient_tests WHERE case_id=?', (case_id,))
+            except Exception:
+                pass
+            try:
+                db.execute('UPDATE patient_clinical_notes SET case_id=NULL WHERE case_id=?', (case_id,))
+            except Exception:
+                pass
+            try:
+                db.execute('UPDATE patient_documents SET case_id=NULL WHERE case_id=?', (case_id,))
+            except Exception:
+                pass
             db.execute('DELETE FROM cases WHERE id=?',(case_id,))
             metadata=get_audit_context()
             db.execute('INSERT INTO audit_log (actor_username,action,target_type,target_id,details,ip_address,device_name,device_location,user_agent) VALUES (?,?,?,?,?,?,?,?,?)',(user['username'],'case.delete','case',str(case_id),json.dumps({'case_id':case['case_id'],'status':case['status'],'slide_count':len(slide_ids),'finalized_report_count':finalized_reports,'filenames':sorted(set(filenames))}),metadata.get('ip_address'),metadata.get('device_name'),metadata.get('device_location'),metadata.get('user_agent')))
