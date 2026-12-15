@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 import openslide
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.dip_service import (
+from app.services.imaging.dip_service import (
     choose_processing_level,
     load_segmentation_result,
     apply_clahe,

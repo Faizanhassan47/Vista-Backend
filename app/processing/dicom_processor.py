@@ -12,7 +12,7 @@ from shutil import copy2
 from typing import Any
 from uuid import uuid4
 
-from app.services.image_validation import ImageValidationError
+from app.services.imaging.image_validation import ImageValidationError
 
 WSI_SOP_CLASS_UID = "1.2.840.10008.5.1.4.1.1.77.1.6"
 RADIOLOGY_SOP_CLASS_UIDS = {

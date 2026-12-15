@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from app.services.image_validation import ImageValidationError
+from app.services.imaging.image_validation import ImageValidationError
 
 MAX_NRRD_VOXELS = 200_000_000
 

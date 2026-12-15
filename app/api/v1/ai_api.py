@@ -20,11 +20,11 @@ import openslide
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from app.services.kongnet_engine import (
+from app.services.ai.kongnet_engine import (
     AI_GALLERY_DIR as KONGNET_GALLERY_DIR,
 )
 
-from app.services.ai_engine import (
+from app.services.ai.ai_engine import (
     AI_GALLERY_DIR,
     AI_REPORT_DIR,
     AI_ROI_DIR,
@@ -47,8 +47,8 @@ from app.services.ai_engine import (
     summarize_classification_scores,
     validate_roi_dimensions,
 )
-from app.services.ai_subscription_service import AISubscriptionService, HOVERNET, MITOTIC_DETECTION
-from app.services.camelyon_engine import (
+from app.services.ai.ai_subscription_service import AISubscriptionService, HOVERNET, MITOTIC_DETECTION
+from app.services.ai.camelyon_engine import (
     FEATURE_CODE as CAMELYON_FEATURE_CODE,
     MODEL_NAME as CAMELYON_MODEL_NAME,
     MODEL_VERSION as CAMELYON_MODEL_VERSION,
@@ -58,7 +58,7 @@ from app.services.camelyon_engine import (
     run_camelyon_whole_slide,
     save_camelyon_analysis_record,
 )
-from app.services.kongnet_engine import (
+from app.services.ai.kongnet_engine import (
     kongnet_manager,
     calculate_kongnet_tiles,
     create_mitotic_overlay_image,
@@ -69,7 +69,7 @@ from app.services.kongnet_engine import (
     MODEL_VERSION as KONGNET_MODEL_VERSION,
     FEATURE_CODE as KONGNET_FEATURE_CODE,
 )
-from app.services.ai_evidence_service import safe_project_ai_analysis
+from app.services.ai.ai_evidence_service import safe_project_ai_analysis
 
 logger = logging.getLogger("pathology.ai_api")
 
@@ -387,7 +387,7 @@ def create_ai_router(connect_func, require_roles_func, get_current_user_func, ge
         level: int,
         auto_tissue: bool,
         feature_code: str,
-        slide: openslide.OpenSlide,
+        slide: openslide.OpenSlide | None,
         slide_path: Path,
         threshold: float | None = None,
         target_mpp: float | None = None,
@@ -400,102 +400,145 @@ def create_ai_router(connect_func, require_roles_func, get_current_user_func, ge
             job.status = "processing"
             job.started_at = datetime.now(timezone.utc).isoformat()
             job.start_time = total_start_time
+            job.stage_detail = "Preparing ROI…"
 
-        def read_mpp(key):
+        # Always use a dedicated OpenSlide handle on this thread. Reusing a handle
+        # opened on the request thread can hang while the viewer serves tiles.
+        owns_slide = False
+        if slide is None:
             try:
-                val = float(slide.properties.get(key))
-                return val if math.isfinite(val) and val > 0 else None
-            except Exception:
-                return None
+                slide = openslide.OpenSlide(str(slide_path))
+                owns_slide = True
+            except Exception as open_exc:
+                if job:
+                    job.status = "failed"
+                    job.error = f"Cannot open slide for KongNet: {open_exc}"
+                    job.completed_at = datetime.now(timezone.utc).isoformat()
+                raise
 
-        mpp_x = read_mpp(openslide.PROPERTY_NAME_MPP_X)
-        mpp_y = read_mpp(openslide.PROPERTY_NAME_MPP_Y)
+        try:
+            def read_mpp(key):
+                try:
+                    val = float(slide.properties.get(key))
+                    return val if math.isfinite(val) and val > 0 else None
+                except Exception:
+                    return None
 
-        with closing(connect_func()) as db:
-            cal_row = db.execute(
-                "SELECT TOP 1 pixel_size_microns FROM image_versions WHERE slide_id = ? ORDER BY version DESC",
-                (slide_id,),
-            ).fetchone()
-            if cal_row and cal_row.get("pixel_size_microns"):
-                if mpp_x is None:
-                    mpp_x = float(cal_row["pixel_size_microns"])
-                if mpp_y is None:
-                    mpp_y = float(cal_row["pixel_size_microns"])
+            mpp_x = read_mpp(openslide.PROPERTY_NAME_MPP_X)
+            mpp_y = read_mpp(openslide.PROPERTY_NAME_MPP_Y)
 
-        if mpp_x is None or mpp_x <= 0 or mpp_y is None or mpp_y <= 0:
-            raise ValueError("KongNet requires valid slide MPP calibration; configure slide calibration before inference.")
+            with closing(connect_func()) as db:
+                cal_row = db.execute(
+                    "SELECT TOP 1 pixel_size_microns FROM image_versions WHERE slide_id = ? ORDER BY version DESC",
+                    (slide_id,),
+                ).fetchone()
+                if cal_row and cal_row.get("pixel_size_microns"):
+                    if mpp_x is None:
+                        mpp_x = float(cal_row["pixel_size_microns"])
+                    if mpp_y is None:
+                        mpp_y = float(cal_row["pixel_size_microns"])
 
-        level0_x, level0_y, w, h, roi_array, auto_detected, tissue_pct = extract_roi(
-            slide=slide,
-            x=eff_x,
-            y=eff_y,
-            width=eff_w,
-            height=eff_h,
-            level=level,
-        )
+            if mpp_x is None or mpp_x <= 0 or mpp_y is None or mpp_y <= 0:
+                raise ValueError("KongNet requires valid slide MPP calibration; configure slide calibration before inference.")
 
-        job_id_str = job.job_id if job else uuid.uuid4().hex[:12]
-        roi_filename = f"roi_s{slide_id}_{job_id_str}.png"
-        roi_path = save_roi_image(roi_array, roi_filename)
-
-        eff_target_mpp = target_mpp if target_mpp is not None else 0.25
-        eff_threshold = threshold if threshold is not None else 0.50
-
-        tile_info = calculate_kongnet_tiles(w, h, mpp_x, mpp_y, target_mpp=eff_target_mpp)
-        total_tiles = tile_info["total_tiles"]
-        if job:
-            job.total_patches = total_tiles
-            job.estimated_seconds = tile_info["estimated_seconds"]
-
-        def on_progress(p: dict):
             if job:
-                job.processed_patches = p.get("processed_patches", job.processed_patches)
-                job.total_patches = p.get("total_patches", job.total_patches)
-                job.percent = p.get("percent", job.percent)
-                job.elapsed_str = p.get("elapsed_str", job.elapsed_str)
-                job.remaining_str = p.get("remaining_str", job.remaining_str)
+                job.stage_detail = "Extracting ROI…"
+
+            level0_x, level0_y, w, h, roi_array, auto_detected, tissue_pct = extract_roi(
+                slide=slide,
+                x=eff_x,
+                y=eff_y,
+                width=eff_w,
+                height=eff_h,
+                level=level,
+            )
+
+            job_id_str = job.job_id if job else uuid.uuid4().hex[:12]
+            roi_filename = f"roi_s{slide_id}_{job_id_str}.png"
+            roi_path = save_roi_image(roi_array, roi_filename)
+
+            eff_target_mpp = target_mpp if target_mpp is not None else 0.25
+            eff_threshold = threshold if threshold is not None else 0.50
+
+            tile_info = calculate_kongnet_tiles(w, h, mpp_x, mpp_y, target_mpp=eff_target_mpp)
+            total_tiles = tile_info["total_tiles"]
+            if job:
+                job.total_patches = total_tiles
+                job.estimated_seconds = tile_info["estimated_seconds"]
+                job.remaining_seconds = tile_info["estimated_seconds"]
+                job.remaining_str = f"~{int(tile_info['estimated_seconds'])}s estimated"
+
+            def on_progress(p: dict):
+                if not job:
+                    return
+                if "processed_patches" in p:
+                    job.processed_patches = p["processed_patches"]
+                if "total_patches" in p:
+                    job.total_patches = p["total_patches"]
+                if "percent" in p:
+                    job.percent = p["percent"]
+                if "elapsed_str" in p:
+                    job.elapsed_str = p["elapsed_str"]
+                if "remaining_str" in p:
+                    job.remaining_str = p["remaining_str"]
+                if "remaining_seconds" in p:
+                    job.remaining_seconds = p["remaining_seconds"]
+                if p.get("stage"):
+                    job.stage_detail = p["stage"]
                 if job.start_time:
                     job.elapsed_seconds = time.time() - job.start_time
 
-        cancel_ev = job.cancel_event if job else None
+            cancel_ev = job.cancel_event if job else None
+            # Scale timeout with tile count (CPU first-tile warm-up can be slow).
+            infer_timeout = max(900, int(total_tiles * 45))
 
-        infer_start = time.time()
-        logger.info("KongNet inference starting on slide %s ROI (%d, %d, %d, %d)...", slide_id, level0_x, level0_y, w, h)
-        try:
-            worker_payload = {
-                "slide_path": str(slide_path),
-                "image_path": str(roi_path),
-                "roi": {"x": level0_x, "y": level0_y, "width": w, "height": h},
-                "mpp_x": mpp_x,
-                "mpp_y": mpp_y,
-                "target_mpp": eff_target_mpp,
-                "threshold": eff_threshold,
-                "tta": tta,
-            }
-            inference_result = kongnet_manager.run_inference(
-                request_payload=worker_payload,
-                progress_callback=on_progress if job else None,
-                cancel_event=cancel_ev,
+            infer_start = time.time()
+            logger.info(
+                "KongNet inference starting on slide %s ROI (%d, %d, %d, %d) — %d tiles, timeout %ds",
+                slide_id, level0_x, level0_y, w, h, total_tiles, infer_timeout,
             )
-        except InterruptedError:
-            if job:
-                job.status = "cancelled"
-                job.error = "Analysis cancelled by user."
-                job.completed_at = datetime.now(timezone.utc).isoformat()
-            raise
-        except TimeoutError as exc:
-            if job:
-                job.status = "timeout"
-                job.error = str(exc)
-                job.completed_at = datetime.now(timezone.utc).isoformat()
-            raise
-        except Exception as inf_exc:
-            logger.error("KongNet inference error on slide %s: %s", slide_id, inf_exc)
-            if job:
-                job.status = "failed"
-                job.error = str(inf_exc)
-                job.completed_at = datetime.now(timezone.utc).isoformat()
-            raise
+            try:
+                worker_payload = {
+                    "slide_path": str(slide_path),
+                    "image_path": str(roi_path),
+                    "roi": {"x": level0_x, "y": level0_y, "width": w, "height": h},
+                    "mpp_x": mpp_x,
+                    "mpp_y": mpp_y,
+                    "target_mpp": eff_target_mpp,
+                    "threshold": eff_threshold,
+                    "tta": tta,
+                }
+                inference_result = kongnet_manager.run_inference(
+                    request_payload=worker_payload,
+                    timeout_seconds=infer_timeout,
+                    progress_callback=on_progress if job else None,
+                    cancel_event=cancel_ev,
+                )
+            except InterruptedError:
+                if job:
+                    job.status = "cancelled"
+                    job.error = "Analysis cancelled by user."
+                    job.completed_at = datetime.now(timezone.utc).isoformat()
+                raise
+            except TimeoutError as exc:
+                if job:
+                    job.status = "timeout"
+                    job.error = str(exc)
+                    job.completed_at = datetime.now(timezone.utc).isoformat()
+                raise
+            except Exception as inf_exc:
+                logger.error("KongNet inference error on slide %s: %s", slide_id, inf_exc)
+                if job:
+                    job.status = "failed"
+                    job.error = str(inf_exc)
+                    job.completed_at = datetime.now(timezone.utc).isoformat()
+                raise
+        finally:
+            if owns_slide and slide is not None:
+                try:
+                    slide.close()
+                except Exception:
+                    pass
 
         infer_elapsed = time.time() - infer_start
         logger.info("KongNet inference completed in %.2fs", infer_elapsed)
@@ -938,6 +981,11 @@ def create_ai_router(connect_func, require_roles_func, get_current_user_func, ge
                     feature_code=MITOTIC_DETECTION,
                 )
 
+                try:
+                    slide.close()
+                except Exception:
+                    pass
+
                 def _bg_kongnet_runner():
                     try:
                         _execute_kongnet_pipeline(
@@ -951,7 +999,7 @@ def create_ai_router(connect_func, require_roles_func, get_current_user_func, ge
                             level=req.level,
                             auto_tissue=req.auto_tissue,
                             feature_code=req.feature_code,
-                            slide=slide,
+                            slide=None,
                             slide_path=slide_path,
                             threshold=req.threshold,
                             target_mpp=req.target_mpp,
@@ -960,11 +1008,6 @@ def create_ai_router(connect_func, require_roles_func, get_current_user_func, ge
                         )
                     except Exception as exc:
                         logger.exception("Background KongNet inference job %s failed: %s", job.job_id, exc)
-                    finally:
-                        try:
-                            slide.close()
-                        except Exception:
-                            pass
 
                 t = threading.Thread(target=_bg_kongnet_runner, daemon=True, name=f"KongNetJobWorker-{job.job_id}")
                 t.start()

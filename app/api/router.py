@@ -34,14 +34,14 @@ from app.api.v1.totalsegmentator_api import create_totalsegmentator_router
 from app.api.v1.xray_api import create_xray_router
 from app.api.v1.queue_api import create_queue_router
 
-from app.services.ai_engine import init_ai_schema
-from app.services.job_queue import init_job_queue_schema
-from app.services.kongnet_engine import init_kongnet_schema
-from app.services.grandqc_repository import init_grandqc_schema
-from app.services.ai_evidence_service import init_ai_evidence_schema
-from app.services.neuromri_engine import init_neuromri_catalog
-from app.services.totalsegmentator_service import init_totalsegmentator_catalog
-from app.services.xray_engine import init_xray_catalog
+from app.services.ai.ai_engine import init_ai_schema
+from app.services.platform.job_queue import init_job_queue_schema
+from app.services.ai.kongnet_engine import init_kongnet_schema
+from app.services.ai.grandqc_repository import init_grandqc_schema
+from app.services.ai.ai_evidence_service import init_ai_evidence_schema
+from app.services.radiology.neuromri_engine import init_neuromri_catalog
+from app.services.radiology.totalsegmentator_service import init_totalsegmentator_catalog
+from app.services.radiology.xray_engine import init_xray_catalog
 
 logger = logging.getLogger("pathology.routes")
 

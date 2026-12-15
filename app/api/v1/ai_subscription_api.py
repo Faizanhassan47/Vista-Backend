@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.security import is_protected_super_admin
-from app.services.ai_subscription_service import AISubscriptionService
+from app.services.ai.ai_subscription_service import AISubscriptionService
 
 
 class SubscriptionCreate(BaseModel):

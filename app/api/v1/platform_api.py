@@ -18,12 +18,12 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app.services.image_validation import ImageValidationError, validate_image_file
-from app.services.object_storage import delete_case_file
-from app.services.ai_subscription_service import AISubscriptionService, HOVERNET
+from app.services.imaging.image_validation import ImageValidationError, validate_image_file
+from app.services.platform.object_storage import delete_case_file
+from app.services.ai.ai_subscription_service import AISubscriptionService, HOVERNET
 from app.utils.audit_context import get_audit_context
-from app.services.scanner_adapters import ADAPTERS, CONVERTERS
-from app.services.hl7_engine import (
+from app.services.imaging.scanner_adapters import ADAPTERS, CONVERTERS
+from app.services.hl7.hl7_engine import (
     SAMPLE_MESSAGES,
     extract_canonical_records,
     generate_hl7_ack,
@@ -82,8 +82,18 @@ DDL = [
  CONSTRAINT UQ_viewer_preferences UNIQUE(slide_id,username), CONSTRAINT CK_viewer_preferences_json CHECK (ISJSON(settings_json)=1))""",
 """IF COL_LENGTH('reports','workflow_status') IS NULL ALTER TABLE reports ADD workflow_status VARCHAR(30) NOT NULL CONSTRAINT DF_reports_workflow DEFAULT 'Draft', approved_by VARCHAR(255) NULL, approved_at DATETIME2 NULL, review_comment VARCHAR(4000) NULL, template_id INT NULL""",
 """IF OBJECT_ID('report_templates','U') IS NULL CREATE TABLE report_templates (
- id INT IDENTITY PRIMARY KEY, name VARCHAR(255) UNIQUE NOT NULL, sections_json VARCHAR(MAX) NOT NULL, active BIT NOT NULL DEFAULT 1,
- created_by VARCHAR(255) NOT NULL, created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())""",
+ id INT IDENTITY PRIMARY KEY, template_name NVARCHAR(255) NOT NULL, name NVARCHAR(255) NULL,
+ org_id INT NULL, branch_id INT NULL, created_by_user_id INT NULL,
+ created_by VARCHAR(255) NOT NULL, created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+ updated_by VARCHAR(255) NULL, updated_at DATETIME2 NULL,
+ active BIT NOT NULL DEFAULT 1, sections_json NVARCHAR(MAX) NULL, template_json NVARCHAR(MAX) NULL)""",
+"""IF COL_LENGTH('report_templates','template_name') IS NULL ALTER TABLE report_templates ADD template_name NVARCHAR(255) NULL""",
+"""IF COL_LENGTH('report_templates','org_id') IS NULL ALTER TABLE report_templates ADD org_id INT NULL""",
+"""IF COL_LENGTH('report_templates','branch_id') IS NULL ALTER TABLE report_templates ADD branch_id INT NULL""",
+"""IF COL_LENGTH('report_templates','created_by_user_id') IS NULL ALTER TABLE report_templates ADD created_by_user_id INT NULL""",
+"""IF COL_LENGTH('report_templates','template_json') IS NULL ALTER TABLE report_templates ADD template_json NVARCHAR(MAX) NULL""",
+"""IF COL_LENGTH('report_templates','updated_by') IS NULL ALTER TABLE report_templates ADD updated_by VARCHAR(255) NULL""",
+"""IF COL_LENGTH('report_templates','updated_at') IS NULL ALTER TABLE report_templates ADD updated_at DATETIME2 NULL""",
 """IF OBJECT_ID('report_reviews','U') IS NULL CREATE TABLE report_reviews (
  id INT IDENTITY PRIMARY KEY, report_id INT NOT NULL REFERENCES reports(id), previous_status VARCHAR(30), new_status VARCHAR(30) NOT NULL,
  comment VARCHAR(4000), actor VARCHAR(255) NOT NULL, created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())""",
@@ -289,8 +299,37 @@ class ReportWorkflowUpdate(BaseModel):
     comment: str = Field(default='', max_length=4000)
 
 class ReportTemplateCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    sections: List[str] = Field(min_length=1, max_length=30)
+    template_name: str = Field(default='', min_length=0, max_length=255)
+    name: str = Field(default='', min_length=0, max_length=255)
+    org_id: int | None = None
+    branch_id: int | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    logo: str | None = None
+    logo_position: str | None = None
+    fonts: dict | None = None
+    colors: dict | None = None
+    sections: dict | list | None = None
+    layout: list | None = None
+    template_json: dict | None = None
+    active: bool = True
+
+
+class ReportTemplateUpdate(BaseModel):
+    template_name: str | None = Field(default=None, max_length=255)
+    name: str | None = Field(default=None, max_length=255)
+    org_id: int | None = None
+    branch_id: int | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    logo: str | None = None
+    logo_position: str | None = None
+    fonts: dict | None = None
+    colors: dict | None = None
+    sections: dict | None = None
+    layout: list | None = None
+    template_json: dict | None = None
+    active: bool | None = None
 
 class ConsultationCreate(BaseModel):
     consultant_username: str = Field(min_length=1, max_length=255)
@@ -673,13 +712,165 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
         return {'id':cur.lastrowid,'slide_id':result['slide_id'],'source_ai_result_id':result_id,'source_type':'AI correction'}
 
     @router.get('/report-templates')
-    def report_templates(_=Depends(require_roles(clinical_read_roles))): return _rows(connect,'SELECT * FROM report_templates WHERE active=1 ORDER BY name')
+    def report_templates(include_inactive: bool = False, user=Depends(require_roles(clinical_read_roles))):
+        from app.services.ai_report.report_templates import ensure_report_templates_schema, serialize_template_row
+        ensure_report_templates_schema(connect)
+        role = user.get('role') or ''
+        is_super = role == 'Super Administrator'
+        clauses = [] if include_inactive and role in administrators else ['active = 1']
+        params: list = []
+        if not is_super:
+            org_id = user.get('org_num')
+            branch_id = user.get('branch_num')
+            if org_id is None:
+                clauses.append('(org_id IS NULL)')
+            else:
+                clauses.append('(org_id IS NULL OR org_id = ?)')
+                params.append(org_id)
+                if branch_id is not None:
+                    clauses.append('(branch_id IS NULL OR branch_id = ?)')
+                    params.append(branch_id)
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        rows = _rows(
+            connect,
+            f'SELECT * FROM report_templates{where} ORDER BY template_name, name, id',
+            tuple(params),
+        )
+        return [serialize_template_row(row) for row in rows]
 
-    @router.post('/report-templates',status_code=201)
-    def create_report_template(item:ReportTemplateCreate,user=Depends(require_roles(administrators))):
+    @router.post('/report-templates', status_code=201)
+    def create_report_template(item: ReportTemplateCreate, user=Depends(require_roles(administrators))):
+        from app.services.ai_report.report_templates import (
+            ensure_report_templates_schema,
+            normalize_template_payload,
+            serialize_template_row,
+        )
+        ensure_report_templates_schema(connect)
+        payload = item.model_dump()
+        name = (payload.get('template_name') or payload.get('name') or payload.get('title') or 'Surgical Pathology Report').strip()
+        if not name:
+            raise HTTPException(400, 'template_name is required')
+        try:
+            template = normalize_template_payload(payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        role = user.get('role') or ''
+        is_super = role == 'Super Administrator'
+        org_id = payload.get('org_id')
+        branch_id = payload.get('branch_id')
+        if not is_super:
+            org_id = user.get('org_num')
+            branch_id = user.get('branch_num') if branch_id is None else branch_id
+            if org_id is None:
+                raise HTTPException(400, 'System administrators must belong to an organization to create templates')
+        template['title'] = payload.get('title') or template.get('title') or name
         with connect() as db:
-            cur=db.execute('INSERT INTO report_templates (name,sections_json,created_by) VALUES (?,?,?)',(item.name,json.dumps(item.sections),user['username'])); db.commit()
-        return {'id':cur.lastrowid,**item.model_dump()}
+            cur = db.execute(
+                """
+                INSERT INTO report_templates
+                  (template_name, name, org_id, branch_id, created_by_user_id, created_by, active, sections_json, template_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    name,
+                    org_id,
+                    branch_id,
+                    user.get('id'),
+                    user.get('username') or '',
+                    1 if payload.get('active', True) else 0,
+                    json.dumps(template.get('sections') or {}, separators=(',', ':')),
+                    json.dumps(template, separators=(',', ':')),
+                ),
+            )
+            db.commit()
+            new_id = cur.lastrowid
+            row = db.execute('SELECT * FROM report_templates WHERE id = ?', (new_id,)).fetchone()
+        return serialize_template_row(row)
+
+    @router.patch('/report-templates/{template_id}')
+    def update_report_template(template_id: int, item: ReportTemplateUpdate, user=Depends(require_roles(administrators))):
+        from app.services.ai_report.report_templates import (
+            ensure_report_templates_schema,
+            normalize_template_payload,
+            parse_template_json,
+            serialize_template_row,
+        )
+        ensure_report_templates_schema(connect)
+        with connect() as db:
+            row = db.execute('SELECT * FROM report_templates WHERE id = ?', (template_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, 'Report template not found')
+            existing = dict(row)
+            role = user.get('role') or ''
+            is_super = role == 'Super Administrator'
+            if not is_super:
+                if existing.get('org_id') not in (None, user.get('org_num')) and existing.get('org_id') != user.get('org_num'):
+                    raise HTTPException(403, 'Cannot edit templates outside your organization')
+            current = parse_template_json(existing.get('template_json'))
+            updates = {k: v for k, v in item.model_dump(exclude_unset=True).items() if v is not None or k in {'logo', 'branch_id', 'active'}}
+            merged = {**current, **(updates.get('template_json') or {}), **updates}
+            try:
+                template = normalize_template_payload(merged)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            name = (updates.get('template_name') or updates.get('name') or existing.get('template_name') or existing.get('name') or template.get('title') or 'Report template').strip()
+            org_id = existing.get('org_id')
+            branch_id = existing.get('branch_id')
+            if is_super:
+                if 'org_id' in item.model_dump(exclude_unset=True):
+                    org_id = item.org_id
+                if 'branch_id' in item.model_dump(exclude_unset=True):
+                    branch_id = item.branch_id
+            elif 'branch_id' in item.model_dump(exclude_unset=True):
+                branch_id = item.branch_id
+            active = existing.get('active', True) if item.active is None else bool(item.active)
+            db.execute(
+                """
+                UPDATE report_templates
+                SET template_name=?, name=?, org_id=?, branch_id=?, active=?,
+                    sections_json=?, template_json=?, updated_by=?, updated_at=SYSUTCDATETIME()
+                WHERE id=?
+                """,
+                (
+                    name,
+                    name,
+                    org_id,
+                    branch_id,
+                    1 if active else 0,
+                    json.dumps(template.get('sections') or {}, separators=(',', ':')),
+                    json.dumps(template, separators=(',', ':')),
+                    user.get('username') or '',
+                    template_id,
+                ),
+            )
+            db.commit()
+            row = db.execute('SELECT * FROM report_templates WHERE id = ?', (template_id,)).fetchone()
+        return serialize_template_row(row)
+
+    @router.delete('/report-templates/{template_id}')
+    def delete_report_template(template_id: int, user=Depends(require_roles(administrators))):
+        from app.services.ai_report.report_templates import ensure_report_templates_schema
+        ensure_report_templates_schema(connect)
+        with connect() as db:
+            row = db.execute('SELECT * FROM report_templates WHERE id = ?', (template_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, 'Report template not found')
+            existing = dict(row)
+            if existing.get('is_default'):
+                raise HTTPException(400, 'The default report template cannot be deleted')
+            role = user.get('role') or ''
+            is_super = role == 'Super Administrator'
+            if not is_super and existing.get('org_id') != user.get('org_num'):
+                raise HTTPException(403, 'Cannot delete templates outside your organization')
+            # Detach reports that still point at this template, then hard-delete.
+            try:
+                db.execute('UPDATE reports SET template_id = NULL WHERE template_id = ?', (template_id,))
+            except Exception:
+                pass
+            db.execute('DELETE FROM report_templates WHERE id = ?', (template_id,))
+            db.commit()
+        return {'deleted': True, 'id': template_id}
 
     @router.patch('/reports/{report_id}/workflow')
     def report_workflow(report_id:int,item:ReportWorkflowUpdate,user=Depends(require_roles(['System Administrator','Pathologist']))):
@@ -850,7 +1041,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                     db.execute("UPDATE ingestion_jobs SET status='Duplicate',progress=100,validation_json=?,completed_at=SYSUTCDATETIME(),error_detail=NULL WHERE id=?",(json.dumps(validation),job_id)); db.commit()
                     return {'id':job_id,'status':'Duplicate','validation':validation}
             if validation.get("file_type") == "dicom-wsi":
-                from app.services.dicom_reader import stage_series
+                from app.services.radiology.dicom_reader import stage_series
                 stored_name = stage_series(validation, uploads_dir)
             else:
                 destination=uploads_dir / f"{uuid4().hex}{source.suffix.lower()}"
@@ -858,7 +1049,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                 stored_name = destination.name
             with connect() as db:
                 if not job['matched_case_id']: raise ValueError('Image must be matched to a case before processing')
-                from app.services.slide_identity import identity_conflict
+                from app.services.imaging.slide_identity import identity_conflict
                 conflict = identity_conflict(connect, job['matched_case_id'], validation)
                 if conflict:
                     db.execute("INSERT INTO reconciliation_items (ingestion_job_id,proposed_case_id,reason) VALUES (?,?,?)", (job_id, None, conflict))
@@ -1700,3 +1891,8 @@ def init_platform_schema(connect):
     with connect() as db:
         for statement in DDL: db.execute(statement)
         db.commit()
+    try:
+        from app.services.ai_report.report_templates import ensure_report_templates_schema
+        ensure_report_templates_schema(connect)
+    except Exception:
+        logger.exception('report_templates.schema_init_failed')

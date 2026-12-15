@@ -35,8 +35,8 @@ from app.core.security import (
     INTAKE_ROLES,
     ROLE_PATHOLOGIST,
 )
-from app.services.image_validation import ImageValidationError, validate_image_file
-from app.services.radiology_frames import (
+from app.services.imaging.image_validation import ImageValidationError, validate_image_file
+from app.services.radiology.radiology_frames import (
     dicom_thumbnail_jpeg,
     dicom_volume_bytes,
     hu_mask_png,
@@ -52,9 +52,9 @@ from app.services.radiology_frames import (
     calibrated_ct_pixels,
     dicom_intensity_pixels,
 )
-from app.services.vessel_enhancement import cancel_job, frangi_2d, job_status, job_volume, sigma_range, start_volume_job
-from app.services.object_storage import delete_case_file, upload_case_file
-from app.services.slide_cache import (
+from app.services.radiology.vessel_enhancement import cancel_job, frangi_2d, job_status, job_volume, sigma_range, start_volume_job
+from app.services.platform.object_storage import delete_case_file, upload_case_file
+from app.services.imaging.slide_cache import (
     DeepZoomGenerator,
     get_cached_tile,
     get_cached_wsi_slide_helper,
@@ -675,7 +675,7 @@ def create_cases_router(
                         )
                     case_pk = cursor.lastrowid
                     if patient_id is not None:
-                        from app.services.patient_test_link import ensure_patient_test_for_case
+                        from app.services.patient.patient_test_link import ensure_patient_test_for_case
 
                         ensure_patient_test_for_case(
                             db,
@@ -1188,7 +1188,7 @@ def create_cases_router(
             response = frangi_2d(values, scales, alpha=alpha, beta=beta, bright=bright)
             if float(response.max()) <= 0:
                 raise HTTPException(422, "No tubular response was found for these settings")
-            from app.services.radiology_frames import _png
+            from app.services.radiology.radiology_frames import _png
             return Response(_png((response * 255).astype("uint8")), media_type="image/png", headers={"X-Vessel-Scales": ",".join(str(item) for item in scales)})
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

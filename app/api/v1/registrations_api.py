@@ -23,7 +23,7 @@ from app.core.security import (
     CLINICAL_READ_ROLES,
     ROLE_PATHOLOGIST,
 )
-from app.services.registration_service import (
+from app.services.imaging.registration_service import (
     RegistrationError,
     estimate_manual_registration,
     run_automatic_registration,

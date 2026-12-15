@@ -11,9 +11,9 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.radiology_frames import nifti_calibration
-from app.services.totalsegmentator_jobs import get_job, label_volume_bytes, latest_for_slide, overlay_png, start_job
-from app.services.totalsegmentator_service import TotalSegmentatorError, apply_modality_verification, class_ids, settings, structures_for_modality, task_for_modality
+from app.services.radiology.radiology_frames import nifti_calibration
+from app.services.radiology.totalsegmentator_jobs import get_job, label_volume_bytes, latest_for_slide, overlay_png, start_job
+from app.services.radiology.totalsegmentator_service import TotalSegmentatorError, apply_modality_verification, class_ids, settings, structures_for_modality, task_for_modality
 
 logger = logging.getLogger("pathology.totalsegmentator")
 
@@ -217,7 +217,7 @@ def _prepare_input(slide, stored_path_func, connect_func):
 def _write_dicom_nifti(files, destination):
     import pydicom
     import nibabel as nib
-    from app.services.radiology_frames import calibrated_ct_pixels, dicom_intensity_pixels
+    from app.services.radiology.radiology_frames import calibrated_ct_pixels, dicom_intensity_pixels
 
     datasets = []
     for file in files:

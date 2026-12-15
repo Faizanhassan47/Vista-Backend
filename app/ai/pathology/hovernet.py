@@ -539,6 +539,7 @@ class AIJob:
         self.elapsed_str = "00:00"
         self.remaining_seconds = estimated_seconds
         self.remaining_str = None
+        self.stage_detail = None
         self.status = "pending"  # pending, processing, completed, failed, cancelled, timeout
         self.analysis_id = None
         self.result = None
@@ -563,13 +564,15 @@ class AIJob:
             if self.processed_patches > 0 and curr_elapsed > 0:
                 sec_per_patch = curr_elapsed / self.processed_patches
                 rem_sec = max(0.0, (self.total_patches - self.processed_patches) * sec_per_patch)
-            elif rem_sec is None and self.estimated_seconds:
-                rem_sec = max(0.0, self.estimated_seconds - curr_elapsed)
+            elif self.estimated_seconds:
+                rem_sec = max(0.0, float(self.estimated_seconds) - curr_elapsed)
 
         stage = "Ready"
         if self.status == "processing":
             if self.processed_patches > 0:
                 stage = f"Analyzing patch {self.processed_patches} of {self.total_patches}..."
+            elif self.stage_detail:
+                stage = self.stage_detail
             else:
                 stage = f"Running {self.feature_code} inference..."
         elif self.status == "completed":

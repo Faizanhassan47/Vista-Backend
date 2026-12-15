@@ -15,8 +15,8 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.core.security import ADMIN_ROLES, CLINICAL_READ_ROLES, ROLE_PATHOLOGIST
-from app.services.ai_evidence_service import list_verified_findings_for_case
-from app.services.export import export
+from app.services.ai_report.ai_report_draft import build_ai_model_report_draft
+from app.services.patient.export import export
 
 
 class ReportFindingCreate(BaseModel):
@@ -33,6 +33,7 @@ class ReportUpdate(BaseModel):
     diagnosis: str = Field(default="", max_length=4000)
     comments: str = Field(default="", max_length=4000)
     reviewer_name: str = Field(default="", max_length=120)
+    template_id: int | None = None
     findings: List[ReportFindingCreate] = []
 
 
@@ -81,49 +82,13 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
 
     @router.get("/api/cases/{case_pk}/ai-report-draft", dependencies=[Depends(require_roles(pathologist_and_admin))])
     def ai_report_draft(case_pk: int, current_user: dict = Depends(get_current_user)):
-        """Draft microscopic text from explicitly Accepted/Corrected Evidence Map findings only."""
+        """Draft report sections from completed AI model analyses for this case."""
         case = get_case_fn(case_pk)
         require_assigned_case_fn(case, current_user)
-        findings = list_verified_findings_for_case(connect, case_pk)
-        if not findings:
-            raise HTTPException(
-                404,
-                "No verified Evidence Map findings are available for this case. Accept or Correct findings before inserting an AI-assisted draft.",
-            )
-
-        lines = [
-            "AI-ASSISTED MICROSCOPIC FINDINGS DRAFT",
-            "Research-use output only. Limited to pathologist-verified Evidence Map findings. Model scores are uncalibrated and this draft is not a diagnosis.",
-            "",
-        ]
-        for item in findings:
-            slide = item.get("slide_label") or "Unlabelled slide"
-            stain = f" ({item['stain']})" if item.get("stain") else ""
-            score = item.get("score")
-            score_text = (
-                f"; uncalibrated score {float(score):.3f}"
-                if score is not None
-                else ""
-            )
-            lines.append(
-                f"- {slide}{stain}: verified {item.get('finding_type')} "
-                f"({item.get('label') or 'unlabelled'}) via {item.get('model_name')} "
-                f"{item.get('model_version') or ''} [{item.get('review_status')}]"
-                f"{score_text}; source {item.get('source_kind')}#{item.get('source_analysis_id')} "
-                f"/ evidence #{item.get('id')}."
-            )
-            lines.append(
-                "  Calibration: uncalibrated model output — not a clinical probability."
-            )
-
-        draft = "\n".join(lines)
-        return {
-            "microscopic_findings": draft[:4000],
-            "result_count": len(findings),
-            "disclaimer": lines[1],
-            "source": "ai_evidence_findings",
-            "review_required": True,
-        }
+        try:
+            return build_ai_model_report_draft(connect, case_pk)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @router.post("/api/cases/{case_pk}/reports", status_code=201, dependencies=[Depends(require_roles(pathologist_and_admin))])
     def create_draft_report(case_pk: int, current_user: dict = Depends(get_current_user)):
@@ -187,11 +152,11 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
             db.execute(
                 """UPDATE reports SET 
                    specimen_clinical=?, gross_description=?, microscopic_findings=?, 
-                   diagnosis=?, comments=?, reviewer_name=?
+                   diagnosis=?, comments=?, reviewer_name=?, template_id=COALESCE(?, template_id)
                    WHERE id = ?""",
                 (update.specimen_clinical.strip(), update.gross_description.strip(),
                  update.microscopic_findings.strip(), update.diagnosis.strip(),
-                 update.comments.strip(), current_user["display_name"], report_id)
+                 update.comments.strip(), current_user["display_name"], update.template_id, report_id)
             )
 
             db.execute("DELETE FROM report_findings WHERE report_id = ?", (report_id,))
@@ -234,7 +199,7 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
             db.commit()
             row = db.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
         try:
-            from app.services.hl7_apply import deliver_final_result
+            from app.services.hl7.hl7_apply import deliver_final_result
             deliver_final_result(report["case_id"], row.get("diagnosis") or "")
         except Exception:
             pass
@@ -283,6 +248,23 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                    ORDER BY rf.sort_order""",
                 (report_id,),
             ).fetchall()
+            template_row = None
+            if report.get("template_id"):
+                template_row = db.execute(
+                    "SELECT * FROM report_templates WHERE id = ?",
+                    (report["template_id"],),
+                ).fetchone()
+            if not template_row:
+                template_row = db.execute(
+                    """SELECT TOP 1 * FROM report_templates
+                       WHERE active = 1
+                       ORDER BY id"""
+                ).fetchone()
+
+        template_payload = None
+        if template_row:
+            from app.services.ai_report.report_templates import parse_template_json
+            template_payload = parse_template_json(dict(template_row).get("template_json"))
 
         output, filename = export(
             "report",
@@ -292,6 +274,7 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 "specimens": [dict(item) for item in specimens],
                 "slides": [dict(item) for item in slides],
                 "findings": [dict(item) for item in findings],
+                "template": template_payload,
             },
             exported_by=current_user.get("username") or "",
         )
