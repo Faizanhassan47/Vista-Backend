@@ -37,6 +37,10 @@ class ReportUpdate(BaseModel):
     findings: List[ReportFindingCreate] = []
 
 
+class ReportAmendRequest(BaseModel):
+    reason: str = Field(..., min_length=3, max_length=2000)
+
+
 def create_reports_router(connect, require_roles, get_current_user, get_case_fn, require_assigned_case_fn, audit):
     router = APIRouter(tags=["Reports"])
 
@@ -57,12 +61,20 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
             ).fetchall()
             patient = db.execute(
                 """SELECT TOP 1 p.display_label, p.patient_identifier, p.medical_record_number
-                   FROM accessions a
-                   JOIN patients p ON p.id = a.patient_id
-                   WHERE a.case_id = ?
-                   ORDER BY a.created_at DESC""",
+                   FROM cases c
+                   LEFT JOIN patients p ON p.id = c.patient_id
+                   WHERE c.id = ? AND c.patient_id IS NOT NULL""",
                 (report["case_id"],),
             ).fetchone()
+            if not patient or not patient["display_label"]:
+                patient = db.execute(
+                    """SELECT TOP 1 p.display_label, p.patient_identifier, p.medical_record_number
+                       FROM accessions a
+                       JOIN patients p ON p.id = a.patient_id
+                       WHERE a.case_id = ?
+                       ORDER BY a.created_at DESC""",
+                    (report["case_id"],),
+                ).fetchone()
         report["findings"] = [dict(f) for f in findings]
         if patient:
             report["patient_name"] = patient["display_label"]
@@ -111,14 +123,28 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 (case_pk,)
             ).fetchone()
 
+            report_cols = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
+            ).fetchall()}
+            org_num = current_user.get("org_num")
+            case_org = db.execute("SELECT org_num FROM cases WHERE id=?", (case_pk,)).fetchone() if "org_num" in report_cols else None
+            if case_org and "org_num" in (case_org.keys() if hasattr(case_org, "keys") else []):
+                org_num = case_org["org_num"] if case_org["org_num"] is not None else org_num
+
             if prev:
+                cols = ["case_id", "version", "status", "specimen_clinical", "gross_description",
+                        "microscopic_findings", "diagnosis", "comments", "reviewer_name"]
+                vals = [case_pk, next_version, "Draft", prev["specimen_clinical"], prev["gross_description"],
+                        prev["microscopic_findings"], prev["diagnosis"], prev["comments"], current_user["display_name"]]
+                if "org_num" in report_cols:
+                    cols.append("org_num"); vals.append(org_num)
+                if "amended_from_id" in report_cols:
+                    cols.append("amended_from_id"); vals.append(prev["id"])
+                if "workflow_status" in report_cols:
+                    cols.append("workflow_status"); vals.append("Draft")
                 cursor = db.execute(
-                    """INSERT INTO reports 
-                       (case_id, version, status, specimen_clinical, gross_description, 
-                        microscopic_findings, diagnosis, comments, reviewer_name)
-                       VALUES (?, ?, 'Draft', ?, ?, ?, ?, ?, ?)""",
-                    (case_pk, next_version, prev["specimen_clinical"], prev["gross_description"],
-                     prev["microscopic_findings"], prev["diagnosis"], prev["comments"], current_user["display_name"])
+                    f"INSERT INTO reports ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    tuple(vals),
                 )
                 new_id = cursor.lastrowid
                 findings = db.execute("SELECT * FROM report_findings WHERE report_id = ?", (prev["id"],)).fetchall()
@@ -127,10 +153,19 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                         "INSERT INTO report_findings (report_id, slide_id, annotation_id, text, sort_order) VALUES (?, ?, ?, ?, ?)",
                         (new_id, f["slide_id"], f["annotation_id"], f["text"], f["sort_order"])
                     )
+                if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='report_amendments'").fetchone():
+                    db.execute(
+                        "INSERT INTO report_amendments (prior_report_id, new_report_id, reason, created_by) VALUES (?,?,?,?)",
+                        (prev["id"], new_id, "Amendment draft created from finalized report", current_user["username"]),
+                    )
             else:
+                cols = ["case_id", "version", "status", "reviewer_name"]
+                vals = [case_pk, next_version, "Draft", current_user["display_name"]]
+                if "org_num" in report_cols:
+                    cols.append("org_num"); vals.append(org_num)
                 cursor = db.execute(
-                    "INSERT INTO reports (case_id, version, status, reviewer_name) VALUES (?, ?, 'Draft', ?)",
-                    (case_pk, next_version, current_user['display_name'])
+                    f"INSERT INTO reports ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    tuple(vals),
                 )
                 new_id = cursor.lastrowid
 
@@ -142,18 +177,23 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
     @router.patch("/api/reports/{report_id}", dependencies=[Depends(require_roles(pathologist_and_admin))])
     def update_report(report_id: int, update: ReportUpdate, current_user: dict = Depends(get_current_user)):
         with closing(connect()) as db:
+            from app.core.org_scope import assert_report_org_access
+            assert_report_org_access(db, report_id, current_user)
             report = db.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
             if not report:
                 raise HTTPException(404, "Report not found")
             require_assigned_case_fn(get_case_fn(report["case_id"]), current_user)
             if report["status"] != "Draft":
-                raise HTTPException(400, "Cannot edit a finalized report")
+                raise HTTPException(400, "Cannot edit a finalized report; create an amendment draft instead")
+            workflow = report["workflow_status"] if "workflow_status" in report.keys() else None
+            if workflow in {"Approved", "Finalized"}:
+                raise HTTPException(400, "Cannot edit an approved or finalized report; create an amendment draft instead")
 
             db.execute(
                 """UPDATE reports SET 
                    specimen_clinical=?, gross_description=?, microscopic_findings=?, 
                    diagnosis=?, comments=?, reviewer_name=?, template_id=COALESCE(?, template_id)
-                   WHERE id = ?""",
+                   WHERE id = ? AND status = 'Draft'""",
                 (update.specimen_clinical.strip(), update.gross_description.strip(),
                  update.microscopic_findings.strip(), update.diagnosis.strip(),
                  update.comments.strip(), current_user["display_name"], update.template_id, report_id)
@@ -190,7 +230,22 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 return serialize_report(report)
 
             now = datetime.now(timezone.utc).replace(tzinfo=None)
-            db.execute("UPDATE reports SET status = 'Finalized', finalized_at = ? WHERE id = ?", (now, report_id))
+            report_cols = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
+            ).fetchall()}
+            if "workflow_status" in report_cols:
+                db.execute(
+                    "UPDATE reports SET status = 'Finalized', workflow_status = 'Finalized', finalized_at = ?, approved_by = COALESCE(approved_by, ?), approved_at = COALESCE(approved_at, ?) WHERE id = ? AND status = 'Draft'",
+                    (now, current_user["username"], now, report_id),
+                )
+            else:
+                db.execute("UPDATE reports SET status = 'Finalized', finalized_at = ? WHERE id = ? AND status = 'Draft'", (now, report_id))
+            if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='report_signatures'").fetchone():
+                db.execute(
+                    """INSERT INTO report_signatures (report_id, signer_username, signer_display_name, signer_role, meaning)
+                       VALUES (?, ?, ?, ?, 'Finalization')""",
+                    (report_id, current_user["username"], current_user.get("display_name"), current_user.get("role")),
+                )
             db.execute(
                 "UPDATE cases SET status = 'Reviewed' WHERE id = ? AND CAST(status AS NVARCHAR(100)) <> 'Reviewed'",
                 (report["case_id"],),
@@ -203,6 +258,58 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
             deliver_final_result(report["case_id"], row.get("diagnosis") or "")
         except Exception:
             pass
+        return serialize_report(row)
+
+    @router.post("/api/reports/{report_id}/amend", status_code=201, dependencies=[Depends(require_roles(pathologist_and_admin))])
+    def amend_report(report_id: int, body: ReportAmendRequest, current_user: dict = Depends(get_current_user)):
+        with closing(connect()) as db:
+            prior = db.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+            if not prior:
+                raise HTTPException(404, "Report not found")
+            require_assigned_case_fn(get_case_fn(prior["case_id"]), current_user)
+            if prior["status"] != "Finalized":
+                raise HTTPException(400, "Only finalized reports can be amended")
+            existing_draft = db.execute(
+                "SELECT * FROM reports WHERE case_id = ? AND status = 'Draft'", (prior["case_id"],)
+            ).fetchone()
+            if existing_draft:
+                raise HTTPException(409, "A draft already exists for this case; finalize or delete it before amending")
+            latest = db.execute(
+                "SELECT TOP 1 version FROM reports WHERE case_id = ? ORDER BY version DESC",
+                (prior["case_id"],),
+            ).fetchone()
+            next_version = (latest["version"] + 1) if latest else 1
+            report_cols = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
+            ).fetchall()}
+            cols = ["case_id", "version", "status", "specimen_clinical", "gross_description",
+                    "microscopic_findings", "diagnosis", "comments", "reviewer_name"]
+            vals = [prior["case_id"], next_version, "Draft", prior["specimen_clinical"], prior["gross_description"],
+                    prior["microscopic_findings"], prior["diagnosis"], prior["comments"], current_user["display_name"]]
+            if "org_num" in report_cols and "org_num" in prior.keys():
+                cols.append("org_num"); vals.append(prior["org_num"])
+            if "amended_from_id" in report_cols:
+                cols.append("amended_from_id"); vals.append(prior["id"])
+            if "workflow_status" in report_cols:
+                cols.append("workflow_status"); vals.append("Amended")
+            cursor = db.execute(
+                f"INSERT INTO reports ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                tuple(vals),
+            )
+            new_id = cursor.lastrowid
+            for f in db.execute("SELECT * FROM report_findings WHERE report_id = ?", (prior["id"],)).fetchall():
+                db.execute(
+                    "INSERT INTO report_findings (report_id, slide_id, annotation_id, text, sort_order) VALUES (?, ?, ?, ?, ?)",
+                    (new_id, f["slide_id"], f["annotation_id"], f["text"], f["sort_order"]),
+                )
+            if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='report_amendments'").fetchone():
+                db.execute(
+                    "INSERT INTO report_amendments (prior_report_id, new_report_id, reason, created_by) VALUES (?,?,?,?)",
+                    (prior["id"], new_id, body.reason.strip(), current_user["username"]),
+                )
+            audit(db, current_user["username"], "report.amend", "report", new_id, f"prior={report_id}; reason={body.reason[:200]}")
+            db.commit()
+            row = db.execute("SELECT * FROM reports WHERE id = ?", (new_id,)).fetchone()
         return serialize_report(row)
 
     @router.get("/api/reports/{report_id}/pdf", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
@@ -220,7 +327,7 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                        SELECT TOP 1 ax.patient_id, ax.accession_number, ax.created_at
                        FROM accessions ax WHERE ax.case_id = c.id ORDER BY ax.created_at DESC
                    ) a
-                   LEFT JOIN patients p ON p.id = a.patient_id
+                   LEFT JOIN patients p ON p.id = COALESCE(c.patient_id, a.patient_id)
                    WHERE c.id = ?""",
                 (report["case_id"],),
             ).fetchone()

@@ -527,6 +527,13 @@ def init_db(connect_fn):
             IF OBJECT_ID('dicom_studies','U') IS NULL CREATE TABLE dicom_studies (
                 id INT IDENTITY PRIMARY KEY,
                 study_instance_uid VARCHAR(128) NOT NULL UNIQUE,
+                patient_id INT NULL,
+                case_id INT NULL,
+                org_num INT NULL,
+                modality VARCHAR(40) NULL,
+                study_description NVARCHAR(512) NULL,
+                study_date DATE NULL,
+                asset_id INT NULL,
                 created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
             )
         """)
@@ -554,5 +561,10 @@ def init_db(connect_fn):
         try:
             from app.services.ai.ai_engine import init_ai_schema
             init_ai_schema(connect_fn)
+        except Exception:
+            pass
+        try:
+            from sql.enterprise_schema import apply_enterprise_schema
+            apply_enterprise_schema(connect_fn)
         except Exception:
             pass

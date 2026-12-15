@@ -69,6 +69,8 @@ CREATE TABLE dbo.patients (
     phone                   VARCHAR(40) NULL,
     address                 NVARCHAR(1000) NULL,
     status                  VARCHAR(30) NOT NULL CONSTRAINT DF_patients_status DEFAULT ('Active'),
+    organization_id         VARCHAR(100) NULL,
+    org_num                 INT NULL,
     demographics_json       NVARCHAR(MAX) NULL CONSTRAINT CK_patients_demographics_json CHECK (demographics_json IS NULL OR ISJSON(demographics_json)=1),
     created_by              VARCHAR(255) NULL,
     updated_by              VARCHAR(255) NULL,
@@ -82,6 +84,9 @@ IF OBJECT_ID('dbo.cases', 'U') IS NULL
 CREATE TABLE dbo.cases (
     id                  INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_cases PRIMARY KEY,
     case_id             VARCHAR(255) NOT NULL CONSTRAINT UQ_cases_case_id UNIQUE,
+    patient_id          INT NULL CONSTRAINT FK_cases_patient REFERENCES dbo.patients(id) ON DELETE SET NULL,
+    org_num             INT NULL,
+    branch_num          INT NULL,
     description         NVARCHAR(MAX) NOT NULL,
     filename            VARCHAR(255) NOT NULL CONSTRAINT DF_cases_filename DEFAULT (''),
     file_type           VARCHAR(50) NOT NULL CONSTRAINT DF_cases_file_type DEFAULT ('raster'),
@@ -201,6 +206,8 @@ CREATE TABLE dbo.slides (
     id                      INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_slides PRIMARY KEY,
     case_id                 INT NOT NULL CONSTRAINT FK_slides_cases REFERENCES dbo.cases(id) ON DELETE CASCADE,
     block_id                INT NULL CONSTRAINT FK_slides_block REFERENCES dbo.blocks(id) ON DELETE SET NULL,
+    org_num                 INT NULL,
+    asset_id                INT NULL,
     slide_identifier        VARCHAR(255) NULL,
     label                   NVARCHAR(255) NOT NULL,
     stain                   VARCHAR(100) NOT NULL CONSTRAINT DF_slides_stain DEFAULT (''),
@@ -370,6 +377,8 @@ CREATE TABLE dbo.reports (
     id                      INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_reports PRIMARY KEY,
     case_id                 INT NOT NULL CONSTRAINT FK_reports_case REFERENCES dbo.cases(id) ON DELETE CASCADE,
     template_id             INT NULL CONSTRAINT FK_reports_template REFERENCES dbo.report_templates(id),
+    org_num                 INT NULL,
+    amended_from_id         INT NULL,
     version                 INT NOT NULL,
     status                  VARCHAR(30) NOT NULL CONSTRAINT CK_reports_status CHECK (status IN ('Draft', 'Finalized')),
     workflow_status         VARCHAR(30) NOT NULL CONSTRAINT DF_reports_workflow DEFAULT ('Draft'),
@@ -498,6 +507,8 @@ CREATE TABLE dbo.ai_jobs (
     model_id            INT NOT NULL CONSTRAINT FK_ai_jobs_model REFERENCES dbo.ai_models(id),
     slide_id            INT NOT NULL CONSTRAINT FK_ai_jobs_slide REFERENCES dbo.slides(id),
     image_version_id    INT NULL CONSTRAINT FK_ai_jobs_image_version REFERENCES dbo.image_versions(id),
+    asset_id            INT NULL,
+    org_num             INT NULL,
     status              VARCHAR(30) NOT NULL,
     progress            INT NOT NULL CONSTRAINT DF_ai_jobs_progress DEFAULT (0),
     parameters_json     NVARCHAR(MAX) NULL,
@@ -507,6 +518,23 @@ CREATE TABLE dbo.ai_jobs (
     created_at          DATETIME2 NOT NULL CONSTRAINT DF_ai_jobs_created DEFAULT (SYSUTCDATETIME()),
     started_at          DATETIME2 NULL,
     completed_at        DATETIME2 NULL
+);
+GO
+
+IF OBJECT_ID('dbo.ai_results', 'U') IS NULL
+CREATE TABLE dbo.ai_results (
+    id                  INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ai_results PRIMARY KEY,
+    ai_job_id           INT NOT NULL CONSTRAINT FK_ai_results_job REFERENCES dbo.ai_jobs(id),
+    result_type         VARCHAR(80) NOT NULL,
+    geometry_json       NVARCHAR(MAX) NULL,
+    measurements_json   NVARCHAR(MAX) NULL,
+    confidence          FLOAT NULL,
+    raw_output_json     NVARCHAR(MAX) NULL,
+    review_status       VARCHAR(30) NOT NULL CONSTRAINT DF_ai_results_review DEFAULT ('Unreviewed'),
+    reviewed_by         VARCHAR(255) NULL,
+    review_note         NVARCHAR(MAX) NULL,
+    created_at          DATETIME2 NOT NULL CONSTRAINT DF_ai_results_created DEFAULT (SYSUTCDATETIME()),
+    reviewed_at         DATETIME2 NULL
 );
 GO
 
@@ -765,4 +793,162 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_ai_analyses_case_id' AN
 -- Integrations
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_integration_events_status' AND object_id=OBJECT_ID('dbo.integration_events'))
     CREATE INDEX idx_integration_events_status ON dbo.integration_events(status, created_at);
+
+-- Enterprise architecture indexes (phases 1–6)
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_cases_patient_id' AND object_id=OBJECT_ID('dbo.cases'))
+    CREATE INDEX idx_cases_patient_id ON dbo.cases(patient_id) WHERE patient_id IS NOT NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_cases_org_created' AND object_id=OBJECT_ID('dbo.cases'))
+    CREATE INDEX idx_cases_org_created ON dbo.cases(org_num, created_at DESC, id DESC);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_cases_created_at' AND object_id=OBJECT_ID('dbo.cases'))
+    CREATE INDEX idx_cases_created_at ON dbo.cases(created_at DESC, id DESC);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_patients_org_identifier' AND object_id=OBJECT_ID('dbo.patients'))
+    CREATE INDEX idx_patients_org_identifier ON dbo.patients(org_num, patient_identifier);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_ai_jobs_slide_id' AND object_id=OBJECT_ID('dbo.ai_jobs'))
+    CREATE INDEX idx_ai_jobs_slide_id ON dbo.ai_jobs(slide_id, created_at DESC);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='idx_reports_case_workflow' AND object_id=OBJECT_ID('dbo.reports'))
+    CREATE INDEX idx_reports_case_workflow ON dbo.reports(case_id, workflow_status, version DESC);
+GO
+
+-- ------------------------------------------------------------------------------
+-- 10. ENTERPRISE EXTENSIONS (patient domain, radiology, imaging assets, AI, reports)
+-- Apply additive objects also covered by sql/migrations/20261215_phase*.sql
+-- ------------------------------------------------------------------------------
+
+IF OBJECT_ID('dbo.patient_encounters', 'U') IS NULL
+CREATE TABLE dbo.patient_encounters (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_patient_encounters PRIMARY KEY,
+    patient_id INT NOT NULL REFERENCES dbo.patients(id),
+    encounter_identifier VARCHAR(120) NOT NULL,
+    encounter_type VARCHAR(80) NOT NULL,
+    status VARCHAR(30) NOT NULL CONSTRAINT DF_schema_patient_encounter_status DEFAULT ('Open'),
+    occurred_at DATETIME2 NOT NULL,
+    ended_at DATETIME2 NULL,
+    location NVARCHAR(255) NULL,
+    clinician VARCHAR(255) NULL,
+    metadata_json NVARCHAR(MAX) NULL,
+    created_by VARCHAR(255) NOT NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_schema_patient_encounter_created DEFAULT (SYSUTCDATETIME()),
+    updated_at DATETIME2 NOT NULL CONSTRAINT DF_schema_patient_encounter_updated DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UQ_schema_patient_encounter UNIQUE (patient_id, encounter_identifier)
+);
+GO
+
+IF OBJECT_ID('dbo.dicom_studies', 'U') IS NULL
+CREATE TABLE dbo.dicom_studies (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_dicom_studies PRIMARY KEY,
+    study_instance_uid VARCHAR(128) NOT NULL CONSTRAINT UQ_dicom_studies_uid UNIQUE,
+    patient_id INT NULL REFERENCES dbo.patients(id) ON DELETE SET NULL,
+    case_id INT NULL REFERENCES dbo.cases(id) ON DELETE SET NULL,
+    org_num INT NULL,
+    modality VARCHAR(40) NULL,
+    study_description NVARCHAR(512) NULL,
+    study_date DATE NULL,
+    asset_id INT NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_dicom_studies_created DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+IF OBJECT_ID('dbo.dicom_series', 'U') IS NULL
+CREATE TABLE dbo.dicom_series (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_dicom_series PRIMARY KEY,
+    study_id INT NOT NULL REFERENCES dbo.dicom_studies(id),
+    series_instance_uid VARCHAR(128) NOT NULL CONSTRAINT UQ_dicom_series_uid UNIQUE,
+    slide_id INT NULL REFERENCES dbo.slides(id),
+    sop_class_uid VARCHAR(128) NOT NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_dicom_series_created DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+IF OBJECT_ID('dbo.dicom_instances', 'U') IS NULL
+CREATE TABLE dbo.dicom_instances (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_dicom_instances PRIMARY KEY,
+    series_id INT NOT NULL REFERENCES dbo.dicom_series(id),
+    sop_instance_uid VARCHAR(128) NOT NULL CONSTRAINT UQ_dicom_instances_uid UNIQUE,
+    transfer_syntax_uid VARCHAR(128) NULL,
+    stored_filename VARCHAR(512) NOT NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_dicom_instances_created DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+IF OBJECT_ID('dbo.imaging_assets', 'U') IS NULL
+CREATE TABLE dbo.imaging_assets (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_imaging_assets PRIMARY KEY,
+    org_num INT NULL,
+    case_id INT NULL REFERENCES dbo.cases(id) ON DELETE SET NULL,
+    modality VARCHAR(40) NULL,
+    file_format VARCHAR(40) NOT NULL,
+    storage_uri VARCHAR(2048) NOT NULL,
+    file_size BIGINT NULL,
+    checksum VARCHAR(128) NULL,
+    status VARCHAR(40) NOT NULL CONSTRAINT DF_imaging_assets_status DEFAULT ('Ready'),
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_imaging_assets_created DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+IF OBJECT_ID('dbo.ai_job_attempts', 'U') IS NULL
+CREATE TABLE dbo.ai_job_attempts (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ai_job_attempts PRIMARY KEY,
+    ai_job_id INT NOT NULL REFERENCES dbo.ai_jobs(id) ON DELETE CASCADE,
+    attempt_number INT NOT NULL,
+    status VARCHAR(30) NOT NULL,
+    error_detail NVARCHAR(MAX) NULL,
+    metrics_json NVARCHAR(MAX) NULL,
+    started_at DATETIME2 NOT NULL CONSTRAINT DF_ai_job_attempts_started DEFAULT (SYSUTCDATETIME()),
+    completed_at DATETIME2 NULL,
+    CONSTRAINT UQ_ai_job_attempts UNIQUE (ai_job_id, attempt_number)
+);
+GO
+
+IF OBJECT_ID('dbo.ai_result_reviews', 'U') IS NULL
+CREATE TABLE dbo.ai_result_reviews (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ai_result_reviews PRIMARY KEY,
+    ai_result_id INT NOT NULL REFERENCES dbo.ai_results(id) ON DELETE CASCADE,
+    previous_status VARCHAR(30) NULL,
+    new_status VARCHAR(30) NOT NULL,
+    reviewed_by VARCHAR(255) NOT NULL,
+    review_note NVARCHAR(MAX) NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_ai_result_reviews_created DEFAULT (SYSUTCDATETIME())
+);
+GO
+
+IF OBJECT_ID('dbo.ai_evidence_sources', 'U') IS NULL
+CREATE TABLE dbo.ai_evidence_sources (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ai_evidence_sources PRIMARY KEY,
+    source_kind VARCHAR(30) NOT NULL,
+    source_analysis_id INT NOT NULL,
+    model_id INT NULL REFERENCES dbo.ai_models(id),
+    model_name VARCHAR(255) NOT NULL,
+    model_version VARCHAR(120) NOT NULL,
+    slide_id INT NULL REFERENCES dbo.slides(id) ON DELETE SET NULL,
+    asset_id INT NULL,
+    image_version_id INT NULL REFERENCES dbo.image_versions(id) ON DELETE SET NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_ai_evidence_sources_created DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UQ_ai_evidence_sources UNIQUE (source_kind, source_analysis_id),
+    CONSTRAINT CK_ai_evidence_sources_kind CHECK (source_kind IN ('ai_analyses', 'qc_analyses', 'ai_jobs'))
+);
+GO
+
+IF OBJECT_ID('dbo.report_signatures', 'U') IS NULL
+CREATE TABLE dbo.report_signatures (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_report_signatures PRIMARY KEY,
+    report_id INT NOT NULL REFERENCES dbo.reports(id) ON DELETE CASCADE,
+    signer_username VARCHAR(255) NOT NULL,
+    signer_display_name NVARCHAR(255) NULL,
+    signer_role VARCHAR(80) NULL,
+    meaning VARCHAR(80) NOT NULL CONSTRAINT DF_report_signatures_meaning DEFAULT ('Approval'),
+    signed_at DATETIME2 NOT NULL CONSTRAINT DF_report_signatures_signed DEFAULT (SYSUTCDATETIME()),
+    signature_hash VARCHAR(128) NULL
+);
+GO
+
+IF OBJECT_ID('dbo.report_amendments', 'U') IS NULL
+CREATE TABLE dbo.report_amendments (
+    id INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_report_amendments PRIMARY KEY,
+    prior_report_id INT NOT NULL REFERENCES dbo.reports(id),
+    new_report_id INT NOT NULL REFERENCES dbo.reports(id),
+    reason NVARCHAR(2000) NOT NULL,
+    created_by VARCHAR(255) NOT NULL,
+    created_at DATETIME2 NOT NULL CONSTRAINT DF_report_amendments_created DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT UQ_report_amendments_new UNIQUE (new_report_id)
+);
 GO

@@ -489,17 +489,68 @@ def create_cases_router(
                 if duplicate:
                     case_ref = duplicate["case_code"] if duplicate.get("case_code") else "another active case"
                     raise HTTPException(409, f"Duplicate image content already exists in Case '{case_ref}'")
-                cursor = db.execute("""INSERT INTO slides
-                    (case_id, label, stain, specimen_description, filename, file_type,
-                     format, file_size, width, height, level_count, upload_state,
-                     qc_status, qc_blur, qc_missing_tissue, qc_note, qc_actor, qc_timestamp,
-                     prepared_slide_id, block_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, 'System Automated QC', SYSUTCDATETIME(), ?, ?)""",
-                    (case_pk, label, stain.strip(), specimen_description.strip(), filename,
-                     validation["file_type"], validation["format"], validation["file_size"],
-                     validation["width"], validation["height"], validation["level_count"],
-                     qc_status_init, qc_blur_flag, qc_tissue_flag, qc_note_init,
-                     prepared_slide_id, block_id))
+                case_cols = {row["COLUMN_NAME"] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+                ).fetchall()}
+                org_num = None
+                if "org_num" in case_cols:
+                    case_meta = db.execute("SELECT org_num FROM cases WHERE id=?", (case_pk,)).fetchone()
+                    org_num = case_meta["org_num"] if case_meta else None
+                asset_id = None
+                if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='imaging_assets'").fetchone():
+                    asset_cur = db.execute(
+                        """INSERT INTO imaging_assets (org_num, case_id, modality, file_format, storage_uri, file_size, checksum, status)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 'Ready')""",
+                        (
+                            org_num,
+                            case_pk,
+                            validation.get("file_type") or "pathology",
+                            validation.get("format") or validation.get("file_type") or "unknown",
+                            filename,
+                            validation["file_size"],
+                            validation.get("checksum_sha256"),
+                        ),
+                    )
+                    asset_id = asset_cur.lastrowid
+                slide_cols = {row["COLUMN_NAME"] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
+                ).fetchall()}
+                cols = [
+                    "case_id", "label", "stain", "specimen_description", "filename", "file_type",
+                    "format", "file_size", "width", "height", "level_count", "upload_state",
+                    "qc_status", "qc_blur", "qc_missing_tissue", "qc_note", "qc_actor", "qc_timestamp",
+                    "prepared_slide_id", "block_id",
+                ]
+                vals = [
+                    case_pk, label, stain.strip(), specimen_description.strip(), filename,
+                    validation["file_type"], validation["format"], validation["file_size"],
+                    validation["width"], validation["height"], validation["level_count"], "ready",
+                    qc_status_init, qc_blur_flag, qc_tissue_flag, qc_note_init,
+                    "System Automated QC", None, prepared_slide_id, block_id,
+                ]
+                # qc_timestamp uses SYSUTCDATETIME() — rebuild insert carefully
+                if "org_num" in slide_cols:
+                    cols.append("org_num"); vals.append(org_num)
+                if "asset_id" in slide_cols and asset_id is not None:
+                    cols.append("asset_id"); vals.append(asset_id)
+                # Replace literal upload_state/qc_actor/qc_timestamp handling
+                sql_cols = []
+                sql_placeholders = []
+                sql_vals = []
+                for col, val in zip(cols, vals):
+                    if col == "upload_state":
+                        sql_cols.append(col); sql_placeholders.append("'ready'")
+                    elif col == "qc_actor":
+                        sql_cols.append(col); sql_placeholders.append("?")
+                        sql_vals.append(val)
+                    elif col == "qc_timestamp":
+                        sql_cols.append(col); sql_placeholders.append("SYSUTCDATETIME()")
+                    else:
+                        sql_cols.append(col); sql_placeholders.append("?"); sql_vals.append(val)
+                cursor = db.execute(
+                    f"INSERT INTO slides ({', '.join(sql_cols)}) VALUES ({', '.join(sql_placeholders)})",
+                    tuple(sql_vals),
+                )
                 calibration = validation["physical_calibration"]
                 pixel_size = calibration["pixel_size_microns_x"] if calibration["available"] else None
                 db.execute("""INSERT INTO image_versions
@@ -590,8 +641,14 @@ def create_cases_router(
             clauses.append("(CAST(case_id AS NVARCHAR(255)) LIKE ? OR CAST(description AS NVARCHAR(MAX)) LIKE ?)")
             params.extend([search_term, search_term])
 
-        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with closing(connect()) as db:
+            from app.core.org_scope import is_super_admin, user_org_num, column_exists
+            if column_exists(db, "cases", "org_num") and not is_super_admin(current_user):
+                org = user_org_num(current_user)
+                if org is not None:
+                    clauses.append("(org_num = ? OR org_num IS NULL)")
+                    params.append(org)
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             if limit is None:
                 rows = db.execute(f"SELECT * FROM cases{where} ORDER BY {order_by}", params).fetchall()
                 return [serialize_case(row) for row in rows]
@@ -659,20 +716,33 @@ def create_cases_router(
                     columns = {row["name"] for row in db.execute(
                         "SELECT COLUMN_NAME as name FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
                     ).fetchall()}
+                    org_num = current_user.get("org_num")
+                    branch_num = current_user.get("branch_num")
+                    insert_cols = ["case_id", "description", "filename", "file_type", "format", "width", "height", "file_size"]
+                    insert_vals = [case_code, description.strip(), "", "raster", None, None, None, None]
                     if "created_by" in columns:
-                        cursor = db.execute(
-                            """INSERT INTO cases
-                               (case_id, description, filename, file_type, format, width, height, file_size, created_by)
-                               VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL, ?)""",
-                            (case_code, description.strip(), creator),
-                        )
-                    else:
-                        cursor = db.execute(
-                            """INSERT INTO cases
-                               (case_id, description, filename, file_type, format, width, height, file_size)
-                               VALUES (?, ?, '', 'raster', NULL, NULL, NULL, NULL)""",
-                            (case_code, description.strip()),
-                        )
+                        insert_cols.append("created_by")
+                        insert_vals.append(creator)
+                    if "patient_id" in columns and patient_id is not None:
+                        insert_cols.append("patient_id")
+                        insert_vals.append(int(patient_id))
+                        if "org_num" in columns:
+                            patient_org = db.execute(
+                                "SELECT org_num FROM patients WHERE id=?", (int(patient_id),)
+                            ).fetchone()
+                            if patient_org and patient_org["org_num"] is not None:
+                                org_num = patient_org["org_num"]
+                    if "org_num" in columns and org_num is not None:
+                        insert_cols.append("org_num")
+                        insert_vals.append(org_num)
+                    if "branch_num" in columns and branch_num is not None:
+                        insert_cols.append("branch_num")
+                        insert_vals.append(branch_num)
+                    placeholders = ", ".join("?" for _ in insert_cols)
+                    cursor = db.execute(
+                        f"INSERT INTO cases ({', '.join(insert_cols)}) VALUES ({placeholders})",
+                        tuple(insert_vals),
+                    )
                     case_pk = cursor.lastrowid
                     if patient_id is not None:
                         from app.services.patient.patient_test_link import ensure_patient_test_for_case
@@ -685,6 +755,13 @@ def create_cases_router(
                             description=description.strip(),
                             actor_username=(current_user.get("username") or creator or "system"),
                         )
+                        # Ensure accession bridge stays consistent when present
+                        accession = db.execute(
+                            "SELECT TOP 1 id, patient_id FROM accessions WHERE case_id=?",
+                            (case_pk,),
+                        ).fetchone()
+                        if accession and accession["patient_id"] not in (None, int(patient_id)):
+                            raise HTTPException(409, "Case accession is linked to another patient")
                     db.commit()
                 last_integrity_error = None
                 break
@@ -859,6 +936,7 @@ def create_cases_router(
     @router.patch("/api/cases/{case_pk}/reviewer", dependencies=[Depends(require_roles(INTAKE_ROLES))])
     def assign_reviewer(case_pk: int, change: ReviewerChange, current_user: dict = Depends(get_current_user)):
         case = get_case_fn(case_pk)
+        require_assigned_case_fn(case, current_user)
         actor = current_user["display_name"]
         reviewer = change.reviewer.strip()
         previous = case["reviewer"]
@@ -1040,17 +1118,89 @@ def create_cases_router(
             """, (validation["checksum_sha256"],)).fetchone()
             if duplicate:
                 raise HTTPException(409, f"Duplicate image content already exists in Case '{duplicate.get('case_code') or 'another active case'}'")
-            cursor = db.execute("""INSERT INTO slides
-                (case_id, label, stain, specimen_description, filename, file_type,
-                 format, file_size, width, height, level_count, upload_state,
-                 qc_status, qc_actor, qc_timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', 'Passed', 'System Automated QC', SYSUTCDATETIME())""",
-                (case_pk, label, stain, specimen_description, filename, validation["file_type"], validation["format"],
-                 validation["file_size"], validation["width"], validation["height"], validation["level_count"]))
+            case_cols = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+            ).fetchall()}
+            org_num = None
+            patient_id = None
+            if "org_num" in case_cols or "patient_id" in case_cols:
+                case_meta = db.execute(
+                    f"SELECT {', '.join(c for c in ('org_num', 'patient_id') if c in case_cols)} FROM cases WHERE id=?",
+                    (case_pk,),
+                ).fetchone()
+                if case_meta:
+                    keys = set(case_meta.keys()) if hasattr(case_meta, "keys") else set()
+                    org_num = case_meta["org_num"] if "org_num" in keys else None
+                    patient_id = case_meta["patient_id"] if "patient_id" in keys else None
+            asset_id = None
+            if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='imaging_assets'").fetchone():
+                asset_cur = db.execute(
+                    """INSERT INTO imaging_assets (org_num, case_id, modality, file_format, storage_uri, file_size, checksum, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'Ready')""",
+                    (org_num, case_pk, validation.get("file_type") or "radiology", validation.get("format") or "unknown",
+                     filename, validation["file_size"], validation.get("checksum_sha256")),
+                )
+                asset_id = asset_cur.lastrowid
+            slide_cols = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
+            ).fetchall()}
+            cols = ["case_id", "label", "stain", "specimen_description", "filename", "file_type",
+                    "format", "file_size", "width", "height", "level_count", "upload_state",
+                    "qc_status", "qc_actor", "qc_timestamp"]
+            placeholders = ["?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?", "'ready'", "'Passed'", "'System Automated QC'", "SYSUTCDATETIME()"]
+            vals = [case_pk, label, stain, specimen_description, filename, validation["file_type"], validation["format"],
+                    validation["file_size"], validation["width"], validation["height"], validation["level_count"]]
+            if "org_num" in slide_cols:
+                cols.append("org_num"); placeholders.append("?"); vals.append(org_num)
+            if "asset_id" in slide_cols and asset_id is not None:
+                cols.append("asset_id"); placeholders.append("?"); vals.append(asset_id)
+            cursor = db.execute(
+                f"INSERT INTO slides ({', '.join(cols)}) VALUES ({', '.join(placeholders)})",
+                tuple(vals),
+            )
+            slide_pk = cursor.lastrowid
             db.execute("""INSERT INTO image_versions (slide_id,version,checksum_sha256,metadata_json,stored_filename)
-                VALUES (?,1,?,?,?)""", (cursor.lastrowid, validation["checksum_sha256"], json.dumps(validation), filename))
+                VALUES (?,1,?,?,?)""", (slide_pk, validation["checksum_sha256"], json.dumps(validation), filename))
+            # Link radiology DICOM studies to case/patient when present
+            dicom = validation.get("dicom") or {}
+            study_uid = dicom.get("study_instance_uid")
+            if study_uid and db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='dicom_studies'").fetchone():
+                study_cols = {row["COLUMN_NAME"] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dicom_studies'"
+                ).fetchall()}
+                study = db.execute("SELECT id FROM dicom_studies WHERE study_instance_uid=?", (study_uid,)).fetchone()
+                if study is None:
+                    if {"patient_id", "case_id", "org_num"}.issubset(study_cols):
+                        study_cur = db.execute(
+                            "INSERT INTO dicom_studies (study_instance_uid, patient_id, case_id, org_num, modality, asset_id) VALUES (?,?,?,?,?,?)",
+                            (study_uid, patient_id, case_pk, org_num, dicom.get("modality") or validation.get("modality"), asset_id),
+                        )
+                        study_id = study_cur.lastrowid
+                    else:
+                        study_cur = db.execute("INSERT INTO dicom_studies (study_instance_uid) VALUES (?)", (study_uid,))
+                        study_id = study_cur.lastrowid
+                else:
+                    study_id = study["id"]
+                    if "case_id" in study_cols:
+                        db.execute(
+                            "UPDATE dicom_studies SET case_id=COALESCE(case_id,?), patient_id=COALESCE(patient_id,?), org_num=COALESCE(org_num,?), asset_id=COALESCE(asset_id,?) WHERE id=?",
+                            (case_pk, patient_id, org_num, asset_id, study_id),
+                        )
+                series_uid = dicom.get("series_instance_uid") or f"{study_uid}.series"
+                sop_class = validation.get("sop_class_uid") or dicom.get("sop_class_uid") or "1.2.840.10008.5.1.4.1.1.2"
+                if series_uid:
+                    existing_series = db.execute(
+                        "SELECT id FROM dicom_series WHERE series_instance_uid=?", (series_uid,)
+                    ).fetchone()
+                    if existing_series:
+                        db.execute("UPDATE dicom_series SET slide_id=COALESCE(slide_id,?) WHERE id=?", (slide_pk, existing_series["id"]))
+                    else:
+                        db.execute(
+                            "INSERT INTO dicom_series (study_id, series_instance_uid, slide_id, sop_class_uid) VALUES (?,?,?,?)",
+                            (study_id, series_uid, slide_pk, sop_class),
+                        )
             db.commit()
-            return db.execute("SELECT * FROM slides WHERE id = ?", (cursor.lastrowid,)).fetchone()
+            return db.execute("SELECT * FROM slides WHERE id = ?", (slide_pk,)).fetchone()
 
     @router.post("/api/cases/{case_pk}/imaging", dependencies=[Depends(require_roles(INTAKE_ROLES))])
     async def add_imaging_series(case_pk: int, label: str = Form("Imaging"), files: list[UploadFile] = File(...), current_user: dict = Depends(get_current_user)):

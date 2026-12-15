@@ -67,6 +67,14 @@ def init_all_schemas(connect_fn):
     init_patient_schema(connect_fn)
 
     try:
+        from sql.enterprise_schema import apply_enterprise_schema
+        result = apply_enterprise_schema(connect_fn)
+        if result.get("errors"):
+            logger.warning("Enterprise schema migration warnings: %s", result["errors"])
+    except Exception:
+        logger.exception("Enterprise schema migration failed")
+
+    try:
         init_ai_schema(connect_fn)
     except Exception:
         logger.exception(
@@ -216,6 +224,8 @@ def create_api_router(
                 get_current_user=get_current_user_fn,
                 get_slide_fn=get_slide_fn,
                 audit=audit_fn,
+                get_case_fn=get_case_fn,
+                require_assigned_case_fn=require_assigned_case_fn,
             )
         )
 

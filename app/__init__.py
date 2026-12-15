@@ -129,6 +129,10 @@ def get_slide(slide_id: int):
 
 
 def require_assigned_case(case, current_user: dict):
+    from app.core.org_scope import assert_row_org_access
+
+    # Organization isolation applies to every role except Super Admin.
+    assert_row_org_access(case, current_user, "case")
     if current_user["role"] != "Pathologist":
         return
     assigned = (case["reviewer"] or "").strip().casefold()
@@ -138,6 +142,13 @@ def require_assigned_case(case, current_user: dict):
     }
     if not assigned or assigned not in identities:
         raise HTTPException(status_code=403, detail="Pathologists may access only cases assigned to them")
+
+
+def require_slide_access(slide, current_user: dict):
+    """Enforce org (+ pathologist assignment) for slide-scoped clinical access."""
+    case = get_case(slide["case_id"])
+    require_assigned_case(case, current_user)
+    return case
 
 
 @app.get("/api/status")
