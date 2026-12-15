@@ -195,16 +195,29 @@ def create_auth_router(connect, require_roles, get_current_user, audit):
                 if org_row:
                     organization_name = org_row["organization_name"]
             if branch_num is not None:
-                branch_row = db.execute(
-                    """
-                    SELECT branch_name
-                    FROM organization_branches
-                    WHERE branch_number = ? AND ISNULL(is_deleted, 0) = 0
-                    """,
-                    (branch_num,),
-                ).fetchone()
+                if org_num is not None:
+                    branch_row = db.execute(
+                        """
+                        SELECT branch_name
+                        FROM organization_branches
+                        WHERE branch_number = ? AND organization_number = ? AND ISNULL(is_deleted, 0) = 0
+                        """,
+                        (branch_num, org_num),
+                    ).fetchone()
+                else:
+                    branch_row = db.execute(
+                        """
+                        SELECT branch_name
+                        FROM organization_branches
+                        WHERE branch_number = ? AND ISNULL(is_deleted, 0) = 0
+                        """,
+                        (branch_num,),
+                    ).fetchone()
                 if branch_row:
                     branch_name = branch_row["branch_name"]
+                elif org_num is not None:
+                    # Branch must belong to the user's organization
+                    branch_num = None
         return {
             "id": current_user.get("id"),
             "username": current_user["username"],

@@ -72,6 +72,10 @@ DDL = [
     "IF COL_LENGTH('patients','updated_at') IS NULL ALTER TABLE patients ADD updated_at DATETIME2 NOT NULL CONSTRAINT DF_patients_updated DEFAULT SYSUTCDATETIME()",
     "IF COL_LENGTH('patients','archived_at') IS NULL ALTER TABLE patients ADD archived_at DATETIME2 NULL",
     "IF COL_LENGTH('patients','organization_id') IS NULL ALTER TABLE patients ADD organization_id VARCHAR(100) NULL",
+    "IF COL_LENGTH('patients','org_num') IS NULL ALTER TABLE patients ADD org_num INT NULL",
+    "IF COL_LENGTH('cases','patient_id') IS NULL ALTER TABLE cases ADD patient_id INT NULL",
+    "IF COL_LENGTH('cases','org_num') IS NULL ALTER TABLE cases ADD org_num INT NULL",
+    "IF COL_LENGTH('cases','branch_num') IS NULL ALTER TABLE cases ADD branch_num INT NULL",
     "IF COL_LENGTH('patients','facility_name') IS NULL ALTER TABLE patients ADD facility_name NVARCHAR(255) NULL",
     "IF COL_LENGTH('patients','department') IS NULL ALTER TABLE patients ADD department NVARCHAR(255) NULL",
     "IF COL_LENGTH('patients','care_team') IS NULL ALTER TABLE patients ADD care_team NVARCHAR(MAX) NULL",
@@ -311,10 +315,13 @@ def _json(value, default=None):
         return {} if default is None else default
 
 
-def _patient_or_404(db, patient_id: int):
+def _patient_or_404(db, patient_id: int, user=None):
     row = db.execute("SELECT * FROM patients WHERE id=?", (patient_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Patient not found")
+    if user is not None:
+        from app.core.org_scope import assert_row_org_access
+        assert_row_org_access(row, user, "patient")
     return row
 
 
@@ -410,7 +417,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     documents_dir.mkdir(parents=True, exist_ok=True)
 
     @router.get("")
-    def list_patients(search: str = "", status: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100), _=Depends(require_roles(READ_ROLES))):
+    def list_patients(search: str = "", status: str | None = None, page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100), user=Depends(require_roles(READ_ROLES))):
         clauses = ["p.archived_at IS NULL"]
         params = []
         if search.strip():
@@ -421,11 +428,17 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             if digits: params.append(f"%{digits}%")
         if status:
             clauses.append("p.status=?"); params.append(status)
-        where = " AND ".join(clauses)
         with connect() as db:
+            from app.core.org_scope import is_super_admin, user_org_num, column_exists
+            if column_exists(db, "patients", "org_num") and not is_super_admin(user):
+                org = user_org_num(user)
+                if org is not None:
+                    clauses.append("(p.org_num = ? OR p.org_num IS NULL)")
+                    params.append(org)
+            where = " AND ".join(clauses)
             total = db.execute(f"SELECT COUNT(*) AS count FROM patients p WHERE {where}", tuple(params)).fetchone()["count"]
             rows = db.execute(f"""SELECT p.*,
-                (SELECT COUNT(DISTINCT a.case_id) FROM accessions a WHERE a.patient_id=p.id AND a.case_id IS NOT NULL) AS total_cases
+                (SELECT COUNT(DISTINCT c.id) FROM cases c WHERE c.patient_id=p.id OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id=p.id AND a.case_id=c.id)) AS total_cases
                 FROM patients p WHERE {where} ORDER BY p.created_at DESC, p.id DESC
                 OFFSET ? ROWS FETCH NEXT ? ROWS ONLY""", tuple(params + [_page(page, page_size), page_size])).fetchall()
         return {"items": [_serialize_patient(row) for row in rows], "page": page, "page_size": page_size, "total": total}
@@ -462,8 +475,21 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             try:
                 care_team_str = json.dumps(item.care_team) if isinstance(item.care_team, list) else item.care_team
                 identifier = item.patient_identifier or allocate_patient_identifier(db, user)
-                cur = db.execute("""INSERT INTO patients (external_id,display_label,patient_identifier,cnic,medical_record_number,first_name,middle_name,last_name,date_of_birth,sex,gender_identity,blood_group,phone,address,status,demographics_json,created_by,updated_by,organization_id,facility_name,department,care_team,consent_status,legal_hold,retention_until)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
+                org_num = user.get("org_num")
+                if item.organization_id and str(item.organization_id).isdigit():
+                    try:
+                        org_num = int(item.organization_id)
+                    except (TypeError, ValueError):
+                        pass
+                patient_cols = {row["COLUMN_NAME"] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='patients'"
+                ).fetchall()}
+                if "org_num" in patient_cols:
+                    cur = db.execute("""INSERT INTO patients (external_id,display_label,patient_identifier,cnic,medical_record_number,first_name,middle_name,last_name,date_of_birth,sex,gender_identity,blood_group,phone,address,status,demographics_json,created_by,updated_by,organization_id,org_num,facility_name,department,care_team,consent_status,legal_hold,retention_until)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, org_num, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
+                else:
+                    cur = db.execute("""INSERT INTO patients (external_id,display_label,patient_identifier,cnic,medical_record_number,first_name,middle_name,last_name,date_of_birth,sex,gender_identity,blood_group,phone,address,status,demographics_json,created_by,updated_by,organization_id,facility_name,department,care_team,consent_status,legal_hold,retention_until)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
                 patient_id = cur.lastrowid
                 audit(db, user["username"], "patient.create", "patient", patient_id, json.dumps({"patient_identifier": identifier}))
                 db.commit()
@@ -485,8 +511,8 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         return _serialize_patient(row)
 
     @router.get("/{patient_id}")
-    def get_patient(patient_id: int, _=Depends(require_roles(READ_ROLES))):
-        with connect() as db: return _serialize_patient(_patient_or_404(db, patient_id))
+    def get_patient(patient_id: int, user=Depends(require_roles(READ_ROLES))):
+        with connect() as db: return _serialize_patient(_patient_or_404(db, patient_id, user))
 
     @router.patch("/{patient_id}")
     def update_patient(patient_id: int, item: PatientUpdate, user=Depends(require_roles(WRITE_ROLES))):
@@ -500,7 +526,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             values["legal_hold"] = 1 if values["legal_hold"] else 0
         if "cnic" in values and values["cnic"] is None: values.pop("cnic")
         with connect() as db:
-            current = _patient_or_404(db, patient_id)
+            current = _patient_or_404(db, patient_id, user)
             if values.get("cnic"):
                 taken = db.execute("SELECT id FROM patients WHERE cnic=? AND id<>?", (values["cnic"], patient_id)).fetchone()
                 if taken: raise HTTPException(409, detail={"message": "A patient with this CNIC already exists", "patient_id": taken["id"]})
@@ -524,7 +550,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     def delete_patient(patient_id: int, cascade_cases: bool = Query(True), user=Depends(require_roles(ADMIN_ROLES))):
         filenames = []
         with connect() as db:
-            patient = _patient_or_404(db, patient_id)
+            patient = _patient_or_404(db, patient_id, user)
             if bool(patient.get("legal_hold")):
                 raise HTTPException(400, "Cannot delete patient record under active legal hold")
             
@@ -694,9 +720,9 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         return {"message": "Patient profile deleted successfully", "patient_id": patient_id}
 
     @router.get("/{patient_id}/medical-history")
-    def medical_history(patient_id: int, _=Depends(require_roles(READ_ROLES))):
+    def medical_history(patient_id: int, user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db, patient_id)
+            _patient_or_404(db, patient_id, user)
             row = db.execute("SELECT * FROM patient_medical_history WHERE patient_id=?", (patient_id,)).fetchone()
             revisions = db.execute("SELECT id,revision_number,changed_by,change_reason,created_at FROM patient_medical_history_revisions WHERE patient_id=? ORDER BY revision_number DESC", (patient_id,)).fetchall()
         return {"schema_version": PATIENT_SCHEMA_VERSION, "history": _json(row["history_json"]) if row else {}, "revision_number": row["revision_number"] if row else 0, "updated_at": row["updated_at"] if row else None, "revisions": [dict(x) for x in revisions]}
@@ -706,7 +732,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         payload = item.model_dump(exclude={"change_reason"})
         encoded = json.dumps(payload, ensure_ascii=False)
         with connect() as db:
-            _patient_or_404(db, patient_id)
+            _patient_or_404(db, patient_id, user)
             current = db.execute("SELECT * FROM patient_medical_history WHERE patient_id=?", (patient_id,)).fetchone()
             revision = (current["revision_number"] + 1) if current else 1
             db.execute("INSERT INTO patient_medical_history_revisions (patient_id,revision_number,schema_version,history_json,changed_by,change_reason) VALUES (?,?,?,?,?,?)", (patient_id, revision, PATIENT_SCHEMA_VERSION, encoded, user["username"], item.change_reason))
@@ -721,8 +747,17 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.post("/{patient_id}/cases", status_code=201)
     def link_case(patient_id: int, item: CaseLink, user=Depends(require_roles(WRITE_ROLES))):
         with connect() as db:
-            _patient_or_404(db, patient_id)
-            if not db.execute("SELECT id FROM cases WHERE id=?", (item.case_id,)).fetchone(): raise HTTPException(404, "Case not found")
+            _patient_or_404(db, patient_id, user)
+            case_columns = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+            ).fetchall()}
+            case_select = "SELECT id, patient_id FROM cases WHERE id=?" if "patient_id" in case_columns else "SELECT id FROM cases WHERE id=?"
+            case_row = db.execute(case_select, (item.case_id,)).fetchone()
+            if not case_row:
+                raise HTTPException(404, "Case not found")
+            case_patient_id = case_row["patient_id"] if "patient_id" in case_columns else None
+            if case_patient_id not in (None, patient_id):
+                raise HTTPException(409, "Case is linked to another patient")
             existing = db.execute("SELECT id,patient_id FROM accessions WHERE case_id=?", (item.case_id,)).fetchone()
             if existing and existing["patient_id"] not in (None, patient_id): raise HTTPException(409, "Case is linked to another patient")
             if existing:
@@ -739,6 +774,13 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
                         accession_id=db.execute("INSERT INTO accessions (case_id,patient_id,accession_number,order_id,priority) VALUES (?,?,?,?,?)", (item.case_id,patient_id,item.accession_number,item.order_id,item.priority)).lastrowid
                     except pyodbc.IntegrityError as exc:
                         raise HTTPException(409, "Accession number is already used") from exc
+            # Keep cases.patient_id in sync with accessions
+            if "patient_id" in case_columns:
+                db.execute("UPDATE cases SET patient_id=? WHERE id=? AND (patient_id IS NULL OR patient_id=?)", (patient_id, item.case_id, patient_id))
+            if "org_num" in case_columns:
+                patient_org = db.execute("SELECT org_num FROM patients WHERE id=?", (patient_id,)).fetchone()
+                if patient_org and patient_org.get("org_num") is not None:
+                    db.execute("UPDATE cases SET org_num=COALESCE(org_num, ?) WHERE id=?", (patient_org["org_num"], item.case_id))
             case_meta = db.execute(
                 "SELECT case_id, description FROM cases WHERE id=?",
                 (item.case_id,),
@@ -774,31 +816,64 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         return body
 
     @router.get("/{patient_id}/cases")
-    def patient_cases(patient_id: int, search: str="", status: str|None=None, date_from: date|None=None, date_to: date|None=None, page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=100), _=Depends(require_roles(READ_ROLES))):
-        clauses=["a.patient_id=?","a.case_id IS NOT NULL"]; params=[patient_id]
-        if search:
-            clauses.append("(c.case_id LIKE ? OR c.description LIKE ? OR c.filename LIKE ? OR a.accession_number LIKE ?)")
-            params.extend([f"%{search}%"] * 4)
-        if status: clauses.append("c.status=?"); params.append(status)
-        if date_from: clauses.append("c.created_at>=?"); params.append(date_from)
-        if date_to: clauses.append("c.created_at<DATEADD(day,1,?)"); params.append(date_to)
-        where=" AND ".join(clauses)
+    def patient_cases(patient_id: int, search: str="", status: str|None=None, date_from: date|None=None, date_to: date|None=None, page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=100), user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id)
-            total=db.execute(f"SELECT COUNT(*) AS count FROM accessions a JOIN cases c ON c.id=a.case_id WHERE {where}",tuple(params)).fetchone()["count"]
-            rows=db.execute(f"""SELECT c.*,a.accession_number,a.order_id,a.priority AS accession_priority,a.due_at AS received_due_at,
-                (SELECT COUNT(*) FROM specimens sp WHERE sp.accession_id=a.id) specimen_count,
-                (SELECT COUNT(*) FROM slides s WHERE s.case_id=c.id) slide_count,
-                (SELECT TOP 1 id FROM slides s WHERE s.case_id=c.id ORDER BY id) first_slide_id,
-                (SELECT TOP 1 id FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) latest_report_id,
-                (SELECT TOP 1 status FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) report_status
-                FROM accessions a JOIN cases c ON c.id=a.case_id WHERE {where} ORDER BY c.created_at DESC,c.id DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY""",tuple(params+[_page(page,page_size),page_size])).fetchall()
+            _patient_or_404(db,patient_id,user)
+            case_columns = {row["COLUMN_NAME"] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+            ).fetchall()}
+            use_direct = "patient_id" in case_columns
+            if use_direct:
+                clauses = ["(c.patient_id=? OR EXISTS (SELECT 1 FROM accessions ax WHERE ax.case_id=c.id AND ax.patient_id=?))"]
+                params = [patient_id, patient_id]
+            else:
+                clauses = ["a.patient_id=?", "a.case_id IS NOT NULL"]
+                params = [patient_id]
+            if search:
+                if use_direct:
+                    clauses.append("(c.case_id LIKE ? OR c.description LIKE ? OR c.filename LIKE ? OR EXISTS (SELECT 1 FROM accessions ax WHERE ax.case_id=c.id AND ax.accession_number LIKE ?))")
+                else:
+                    clauses.append("(c.case_id LIKE ? OR c.description LIKE ? OR c.filename LIKE ? OR a.accession_number LIKE ?)")
+                params.extend([f"%{search}%"] * 4)
+            if status:
+                clauses.append("c.status=?")
+                params.append(status)
+            if date_from:
+                clauses.append("c.created_at>=?")
+                params.append(date_from)
+            if date_to:
+                clauses.append("c.created_at<DATEADD(day,1,?)")
+                params.append(date_to)
+            where = " AND ".join(clauses)
+            if use_direct:
+                total = db.execute(f"SELECT COUNT(*) AS count FROM cases c WHERE {where}", tuple(params)).fetchone()["count"]
+                rows = db.execute(f"""SELECT c.*,
+                    (SELECT TOP 1 accession_number FROM accessions a WHERE a.case_id=c.id ORDER BY a.created_at DESC) accession_number,
+                    (SELECT TOP 1 order_id FROM accessions a WHERE a.case_id=c.id ORDER BY a.created_at DESC) order_id,
+                    (SELECT TOP 1 priority FROM accessions a WHERE a.case_id=c.id ORDER BY a.created_at DESC) accession_priority,
+                    (SELECT TOP 1 due_at FROM accessions a WHERE a.case_id=c.id ORDER BY a.created_at DESC) received_due_at,
+                    (SELECT COUNT(*) FROM accessions a JOIN specimens sp ON sp.accession_id=a.id WHERE a.case_id=c.id) specimen_count,
+                    (SELECT COUNT(*) FROM slides s WHERE s.case_id=c.id) slide_count,
+                    (SELECT TOP 1 id FROM slides s WHERE s.case_id=c.id ORDER BY id) first_slide_id,
+                    (SELECT TOP 1 id FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) latest_report_id,
+                    (SELECT TOP 1 status FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) report_status
+                    FROM cases c WHERE {where} ORDER BY c.created_at DESC,c.id DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY""",
+                    tuple(params + [_page(page, page_size), page_size])).fetchall()
+            else:
+                total=db.execute(f"SELECT COUNT(*) AS count FROM accessions a JOIN cases c ON c.id=a.case_id WHERE {where}",tuple(params)).fetchone()["count"]
+                rows=db.execute(f"""SELECT c.*,a.accession_number,a.order_id,a.priority AS accession_priority,a.due_at AS received_due_at,
+                    (SELECT COUNT(*) FROM specimens sp WHERE sp.accession_id=a.id) specimen_count,
+                    (SELECT COUNT(*) FROM slides s WHERE s.case_id=c.id) slide_count,
+                    (SELECT TOP 1 id FROM slides s WHERE s.case_id=c.id ORDER BY id) first_slide_id,
+                    (SELECT TOP 1 id FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) latest_report_id,
+                    (SELECT TOP 1 status FROM reports r WHERE r.case_id=c.id ORDER BY version DESC) report_status
+                    FROM accessions a JOIN cases c ON c.id=a.case_id WHERE {where} ORDER BY c.created_at DESC,c.id DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY""",tuple(params+[_page(page,page_size),page_size])).fetchall()
         return {"items":[dict(x) for x in rows],"page":page,"page_size":page_size,"total":total}
 
     @router.get("/{patient_id}/tests")
-    def tests(patient_id:int,page:int=Query(1,ge=1),page_size:int=Query(25,ge=1,le=100),_=Depends(require_roles(READ_ROLES))):
+    def tests(patient_id:int,page:int=Query(1,ge=1),page_size:int=Query(25,ge=1,le=100),user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id); total=db.execute("SELECT COUNT(*) count FROM patient_tests WHERE patient_id=?",(patient_id,)).fetchone()["count"]
+            _patient_or_404(db,patient_id,user); total=db.execute("SELECT COUNT(*) count FROM patient_tests WHERE patient_id=?",(patient_id,)).fetchone()["count"]
             rows=db.execute(
                 """
                 SELECT t.*, c.case_id AS case_number, p.patient_identifier
@@ -819,7 +894,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.post("/{patient_id}/tests",status_code=201)
     def create_test(patient_id:int,item:TestCreate,user=Depends(require_roles(CLINICAL_WRITE_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             if item.case_id and not db.execute("SELECT 1 ok FROM accessions WHERE patient_id=? AND case_id=?",(patient_id,item.case_id)).fetchone(): raise HTTPException(400,"Case is not linked to this patient")
             if item.report_id and not db.execute("SELECT 1 ok FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE r.id=? AND a.patient_id=?",(item.report_id,patient_id)).fetchone(): raise HTTPException(400,"Report is not linked to this patient")
             try:
@@ -833,17 +908,17 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         return {"id":test_id,"patient_id":patient_id,**item.model_dump()}
 
     @router.get("/{patient_id}/reports")
-    def reports(patient_id:int,_=Depends(require_roles(READ_ROLES))):
+    def reports(patient_id:int,user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             rows=db.execute("""SELECT DISTINCT r.*,c.case_id AS case_number FROM reports r JOIN cases c ON c.id=r.case_id
                 JOIN accessions a ON a.case_id=c.id WHERE a.patient_id=? ORDER BY r.created_at DESC,r.version DESC""",(patient_id,)).fetchall()
         return [dict(x) for x in rows]
 
     @router.get("/{patient_id}/slides")
-    def slides(patient_id:int,_=Depends(require_roles(READ_ROLES))):
+    def slides(patient_id:int,user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             rows=db.execute("""SELECT DISTINCT s.*,c.case_id AS case_number,sp.specimen_code,b.block_code,
                 (SELECT TOP 1 version FROM image_versions iv WHERE iv.slide_id=s.id ORDER BY version DESC) image_version
                 FROM slides s JOIN cases c ON c.id=s.case_id JOIN accessions a ON a.case_id=c.id
@@ -852,17 +927,17 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         return [dict(x) for x in rows]
 
     @router.get("/{patient_id}/notes")
-    def notes(patient_id:int,case_id:int|None=None,_=Depends(require_roles(READ_ROLES))):
+    def notes(patient_id:int,case_id:int|None=None,user=Depends(require_roles(READ_ROLES))):
         clause="patient_id=? AND is_archived=0"; params=[patient_id]
         if case_id is not None: clause+=" AND case_id=?"; params.append(case_id)
         with connect() as db:
-            _patient_or_404(db,patient_id); rows=db.execute(f"SELECT * FROM patient_clinical_notes WHERE {clause} ORDER BY created_at DESC,id DESC",tuple(params)).fetchall()
+            _patient_or_404(db,patient_id,user); rows=db.execute(f"SELECT * FROM patient_clinical_notes WHERE {clause} ORDER BY created_at DESC,id DESC",tuple(params)).fetchall()
         return [dict(x) for x in rows]
 
     @router.post("/{patient_id}/notes",status_code=201)
     def add_note(patient_id:int,item:ClinicalNoteCreate,user=Depends(require_roles(CLINICAL_WRITE_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             if item.case_id and not db.execute("SELECT 1 ok FROM accessions WHERE patient_id=? AND case_id=?",(patient_id,item.case_id)).fetchone(): raise HTTPException(400,"Case is not linked to this patient")
             note_id=db.execute("INSERT INTO patient_clinical_notes (patient_id,case_id,encounter_id,note_type,note_text,created_by,updated_by) VALUES (?,?,?,?,?,?,?)",(patient_id,item.case_id,item.encounter_id,item.note_type,item.note_text,user["username"],user["username"])).lastrowid
             db.execute("INSERT INTO patient_clinical_note_revisions (note_id,revision_number,note_text,changed_by,change_reason) VALUES (?,1,?,?,?)",(note_id,item.note_text,user["username"],"Note created"))
@@ -882,9 +957,9 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
             return dict(db.execute("SELECT * FROM patient_clinical_notes WHERE id=?",(note_id,)).fetchone())
 
     @router.get("/{patient_id}/documents")
-    def documents(patient_id:int,_=Depends(require_roles(READ_ROLES))):
+    def documents(patient_id:int,user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            _patient_or_404(db,patient_id); rows=db.execute("SELECT id,patient_id,case_id,document_type,original_filename,content_type,file_size,description,uploaded_by,created_at FROM patient_documents WHERE patient_id=? AND archived_at IS NULL ORDER BY created_at DESC",(patient_id,)).fetchall()
+            _patient_or_404(db,patient_id,user); rows=db.execute("SELECT id,patient_id,case_id,document_type,original_filename,content_type,file_size,description,uploaded_by,created_at FROM patient_documents WHERE patient_id=? AND archived_at IS NULL ORDER BY created_at DESC",(patient_id,)).fetchall()
         return [dict(x) for x in rows]
 
     @router.post("/{patient_id}/documents",status_code=201)
@@ -899,7 +974,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         suffix=DOCUMENT_TYPES[content_type]; stored=f"{uuid4().hex}{suffix}"; path=(documents_dir/stored).resolve()
         if path.parent != documents_dir: raise HTTPException(400,"Invalid document path")
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             if case_id and not db.execute("SELECT 1 ok FROM accessions WHERE patient_id=? AND case_id=?",(patient_id,case_id)).fetchone(): raise HTTPException(400,"Case is not linked to this patient")
             # Malware scanning check: Detect suspicious signatures (EICAR test or executable signatures)
             is_malware = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*" in data or data.startswith(b"MZ")
@@ -918,7 +993,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.post("/{patient_id}/documents/{document_id}/quarantine-action")
     def quarantine_action(patient_id: int, document_id: int, action: str = Form(..., pattern=r"^(approve|reject)$"), reason: str = Form(""), user=Depends(require_roles(["System Administrator", "Laboratory Manager"]))):
         with connect() as db:
-            _patient_or_404(db, patient_id)
+            _patient_or_404(db, patient_id, user)
             row = db.execute("SELECT * FROM patient_documents WHERE id=? AND patient_id=? AND archived_at IS NULL", (document_id, patient_id)).fetchone()
             if not row: raise HTTPException(404, "Document not found")
             new_status = "Clean" if action == "approve" else "Rejected"
@@ -931,6 +1006,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.get("/{patient_id}/documents/{document_id}/download")
     def download_document(patient_id:int,document_id:int,user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
+            _patient_or_404(db, patient_id, user)
             row=db.execute("SELECT * FROM patient_documents WHERE id=? AND patient_id=? AND archived_at IS NULL",(document_id,patient_id)).fetchone()
             if not row: raise HTTPException(404,"Document not found")
             if row.get("scan_status") in ("Quarantined", "Rejected") and user["role"] not in ("System Administrator", "Laboratory Manager"):
@@ -953,7 +1029,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         ) events WHERE event_at IS NOT NULL"""
 
     @router.get("/{patient_id}/timeline")
-    def timeline(patient_id:int,event_type:str|None=None,date_from:datetime|None=None,date_to:datetime|None=None,order:str=Query("desc",pattern=r"^(asc|desc)$"),page:int=Query(1,ge=1),page_size:int=Query(30,ge=1,le=100),_=Depends(require_roles(READ_ROLES))):
+    def timeline(patient_id:int,event_type:str|None=None,date_from:datetime|None=None,date_to:datetime|None=None,order:str=Query("desc",pattern=r"^(asc|desc)$"),page:int=Query(1,ge=1),page_size:int=Query(30,ge=1,le=100),user=Depends(require_roles(READ_ROLES))):
         clauses=[]; filters=[]
         if event_type: clauses.append("event_type=?"); filters.append(event_type)
         if date_from: clauses.append("event_at>=?"); filters.append(date_from)
@@ -961,28 +1037,27 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
         where=f" WHERE {' AND '.join(clauses)}" if clauses else ""
         source=timeline_source(); patient_params=[patient_id]*8
         with connect() as db:
-            _patient_or_404(db,patient_id)
+            _patient_or_404(db,patient_id,user)
             total=db.execute(f"SELECT COUNT(*) AS count FROM ({source}) patient_events{where}",tuple(patient_params+filters)).fetchone()["count"]
             rows=db.execute(f"SELECT * FROM ({source}) patient_events{where} ORDER BY event_at {order.upper()},record_id {order.upper()} OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",tuple(patient_params+filters+[_page(page,page_size),page_size])).fetchall()
         return {"items":[dict(x) for x in rows],"page":page,"page_size":page_size,"total":total}
 
-    def complete_profile_data(db,patient_id:int):
-        patient=_serialize_patient(_patient_or_404(db,patient_id))
+    def complete_profile_data(db,patient_id:int,user=None):
+        patient=_serialize_patient(_patient_or_404(db,patient_id,user))
         history=db.execute("SELECT history_json,revision_number,updated_at FROM patient_medical_history WHERE patient_id=?",(patient_id,)).fetchone()
         counts=db.execute("""SELECT
-          (SELECT COUNT(DISTINCT case_id) FROM accessions WHERE patient_id=? AND case_id IS NOT NULL) total_cases,
-          (SELECT COUNT(DISTINCT c.id) FROM accessions a JOIN cases c ON c.id=a.case_id WHERE a.patient_id=? AND CONVERT(VARCHAR(50), c.status)='Reviewed') completed_cases,
+          (SELECT COUNT(DISTINCT c.id) FROM cases c WHERE c.patient_id=? OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id=? AND a.case_id=c.id)) total_cases,
+          (SELECT COUNT(DISTINCT c.id) FROM cases c WHERE (c.patient_id=? OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id=? AND a.case_id=c.id)) AND CONVERT(VARCHAR(50), c.status)='Reviewed') completed_cases,
           (SELECT COUNT(*) FROM patient_tests WHERE patient_id=?) total_tests,
-          (SELECT COUNT(*) FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? AND r.status='Finalized') total_finalized_reports,
-          (SELECT COUNT(*) FROM slides s JOIN accessions a ON a.case_id=s.case_id WHERE a.patient_id=?) total_slides""",(patient_id,)*5).fetchone()
+          (SELECT COUNT(*) FROM reports r JOIN cases c ON c.id=r.case_id WHERE (c.patient_id=? OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id=? AND a.case_id=c.id)) AND r.status='Finalized') total_finalized_reports,
+          (SELECT COUNT(*) FROM slides s JOIN cases c ON c.id=s.case_id WHERE c.patient_id=? OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id=? AND a.case_id=c.id)) total_slides""",(patient_id,)*9).fetchone()
         recent_cases=db.execute(
             """SELECT TOP 5 c.id, c.case_id, c.description, c.filename, c.created_at, c.file_type, c.format,
                       c.width, c.height, c.file_size, c.status, c.reviewer, c.created_by
-               FROM accessions a
-               JOIN cases c ON c.id = a.case_id
-               WHERE a.patient_id = ?
+               FROM cases c
+               WHERE c.patient_id = ? OR EXISTS (SELECT 1 FROM accessions a WHERE a.patient_id = ? AND a.case_id = c.id)
                ORDER BY c.created_at DESC""",
-            (patient_id,),
+            (patient_id, patient_id),
         ).fetchall()
         recent_tests=db.execute("SELECT TOP 5 id,test_identifier,test_name,status,COALESCE(result_date,order_date,created_at) event_at FROM patient_tests WHERE patient_id=? ORDER BY event_at DESC",(patient_id,)).fetchall()
         recent_reports=db.execute("SELECT TOP 5 r.id,r.case_id,r.version,r.status,r.reviewer_name,r.created_at,r.finalized_at FROM reports r JOIN accessions a ON a.case_id=r.case_id WHERE a.patient_id=? ORDER BY r.created_at DESC",(patient_id,)).fetchall()
@@ -992,13 +1067,13 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.get("/{patient_id}/complete-profile")
     def complete_profile(patient_id:int,user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
-            data=complete_profile_data(db,patient_id); audit(db,user["username"],"patient.profile.view","patient",patient_id); db.commit(); return data
+            data=complete_profile_data(db,patient_id,user); audit(db,user["username"],"patient.profile.view","patient",patient_id); db.commit(); return data
 
-    def _export_patient_payload(db, patient_id: int, username: str):
-        data = complete_profile_data(db, patient_id)
+    def _export_patient_payload(db, patient_id: int, user: dict):
+        data = complete_profile_data(db, patient_id, user)
         data.update({
             "exported_at": datetime.now(timezone.utc).isoformat(),
-            "provenance": {"system": "Digital Pathology Image Management System", "exported_by": username},
+            "provenance": {"system": "Digital Pathology Image Management System", "exported_by": user["username"]},
         })
         data["case_history"] = [dict(x) for x in db.execute(
             """SELECT c.id, c.case_id, c.description, c.filename, c.created_at, c.file_type, c.format,
@@ -1050,14 +1125,14 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     @router.get("/{patient_id}/export")
     def export_patient(patient_id:int,user=Depends(require_roles(EXPORT_ROLES))):
         with connect() as db:
-            data = _export_patient_payload(db, patient_id, user["username"])
+            data = _export_patient_payload(db, patient_id, user)
             audit(db,user["username"],"patient.export","patient",patient_id); db.commit()
         return data
 
     @router.get("/{patient_id}/export.pdf")
     def export_patient_pdf(patient_id:int,user=Depends(require_roles(EXPORT_ROLES))):
         with connect() as db:
-            data = _export_patient_payload(db, patient_id, user["username"])
+            data = _export_patient_payload(db, patient_id, user)
             audit(db,user["username"],"patient.export.pdf","patient",patient_id); db.commit()
         output, filename = export("patient", data, exported_by=user["username"])
         return Response(

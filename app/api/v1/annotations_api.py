@@ -41,12 +41,29 @@ class AnnotationUpdate(BaseModel):
     change_reason: str = Field(default="Annotation updated", min_length=1, max_length=2000)
 
 
-def create_annotations_router(connect, require_roles, get_current_user, get_slide_fn, audit):
+def create_annotations_router(
+    connect,
+    require_roles,
+    get_current_user,
+    get_slide_fn,
+    audit,
+    get_case_fn=None,
+    require_assigned_case_fn=None,
+):
     router = APIRouter(tags=["Annotations"])
     pathologist_and_admin = ADMIN_ROLES + [ROLE_PATHOLOGIST]
 
-    def _annotation_for_slide(slide_id: int, annotation_id: int):
-        get_slide_fn(slide_id)
+    def _authorize_slide(slide_id: int, current_user: dict):
+        slide = get_slide_fn(slide_id)
+        if get_case_fn and require_assigned_case_fn:
+            require_assigned_case_fn(get_case_fn(slide["case_id"]), current_user)
+        return slide
+
+    def _annotation_for_slide(slide_id: int, annotation_id: int, current_user: dict | None = None):
+        if current_user is not None:
+            _authorize_slide(slide_id, current_user)
+        else:
+            get_slide_fn(slide_id)
         with closing(connect()) as db:
             row = db.execute(
                 "SELECT * FROM annotations WHERE id = ? AND slide_id = ?",
@@ -90,8 +107,8 @@ def create_annotations_router(connect, require_roles, get_current_user, get_slid
         return label
 
     @router.get("/api/slides/{slide_id}/annotations", dependencies=[Depends(require_roles(CLINICAL_READ_ROLES))])
-    def list_annotations(slide_id: int):
-        get_slide_fn(slide_id)
+    def list_annotations(slide_id: int, current_user: dict = Depends(get_current_user)):
+        _authorize_slide(slide_id, current_user)
         with closing(connect()) as db:
             rows = db.execute(
                 "SELECT * FROM annotations WHERE slide_id = ? ORDER BY id",
@@ -107,7 +124,7 @@ def create_annotations_router(connect, require_roles, get_current_user, get_slid
 
     @router.post("/api/slides/{slide_id}/annotations", status_code=201, dependencies=[Depends(require_roles(pathologist_and_admin))])
     def create_annotation(slide_id: int, annotation: AnnotationCreate, current_user: dict = Depends(get_current_user)):
-        slide = get_slide_fn(slide_id)
+        slide = _authorize_slide(slide_id, current_user)
         label = _validated_geometry(slide, annotation)
         points_json = json.dumps(annotation.points) if annotation.points else None
         with closing(connect()) as db:
@@ -140,7 +157,7 @@ def create_annotations_router(connect, require_roles, get_current_user, get_slid
 
     @router.patch("/api/slides/{slide_id}/annotations/{annotation_id}", dependencies=[Depends(require_roles(pathologist_and_admin))])
     def update_annotation(slide_id: int, annotation_id: int, update: AnnotationUpdate, current_user: dict = Depends(get_current_user)):
-        existing = _annotation_for_slide(slide_id, annotation_id)
+        existing = _annotation_for_slide(slide_id, annotation_id, current_user)
         slide = get_slide_fn(slide_id)
         label = update.label.strip()
         if not label:
@@ -190,7 +207,7 @@ def create_annotations_router(connect, require_roles, get_current_user, get_slid
 
     @router.delete("/api/slides/{slide_id}/annotations/{annotation_id}", status_code=204, dependencies=[Depends(require_roles(pathologist_and_admin))])
     def delete_annotation(slide_id: int, annotation_id: int, current_user: dict = Depends(get_current_user)):
-        annotation = _annotation_for_slide(slide_id, annotation_id)
+        annotation = _annotation_for_slide(slide_id, annotation_id, current_user)
         with closing(connect()) as db:
             db.execute("DELETE FROM annotation_revisions WHERE annotation_id = ?", (annotation_id,))
             result = db.execute(

@@ -1056,18 +1056,76 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                     db.execute("UPDATE ingestion_jobs SET status='Quarantined', error_detail=?, completed_at=SYSUTCDATETIME() WHERE id=?", (conflict, job_id))
                     db.commit()
                     raise ValueError(conflict)
-                cur=db.execute("INSERT INTO slides (case_id,label,stain,specimen_description,filename,file_type,format,file_size,width,height,level_count,upload_state) VALUES (?,?, '', '', ?,?,?,?,?,?,?,'ready')",(job['matched_case_id'],source.stem[:120] or 'Imported slide',stored_name,validation['file_type'],validation['format'],validation['file_size'],validation['width'],validation['height'],validation['level_count']))
+                case_cols = {row['COLUMN_NAME'] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
+                ).fetchall()}
+                org_num = None
+                if 'org_num' in case_cols:
+                    case_meta = db.execute('SELECT org_num FROM cases WHERE id=?', (job['matched_case_id'],)).fetchone()
+                    org_num = case_meta['org_num'] if case_meta else None
+                asset_id = None
+                if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='imaging_assets'").fetchone():
+                    asset_cur = db.execute(
+                        """INSERT INTO imaging_assets (org_num, case_id, modality, file_format, storage_uri, file_size, checksum, status)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, 'Ready')""",
+                        (org_num, job['matched_case_id'], validation.get('file_type') or 'pathology', validation.get('format') or 'unknown', stored_name, validation['file_size'], validation.get('checksum_sha256')),
+                    )
+                    asset_id = asset_cur.lastrowid
+                slide_cols = {row['COLUMN_NAME'] for row in db.execute(
+                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
+                ).fetchall()}
+                slide_insert_cols = ['case_id','label','stain','specimen_description','filename','file_type','format','file_size','width','height','level_count','upload_state']
+                slide_insert_vals = [job['matched_case_id'], source.stem[:120] or 'Imported slide', '', '', stored_name, validation['file_type'], validation['format'], validation['file_size'], validation['width'], validation['height'], validation['level_count'], 'ready']
+                if 'org_num' in slide_cols:
+                    slide_insert_cols.append('org_num'); slide_insert_vals.append(org_num)
+                if 'asset_id' in slide_cols and asset_id is not None:
+                    slide_insert_cols.append('asset_id'); slide_insert_vals.append(asset_id)
+                cur=db.execute(
+                    f"INSERT INTO slides ({', '.join(slide_insert_cols)}) VALUES ({', '.join('?' for _ in slide_insert_cols)})",
+                    tuple(slide_insert_vals),
+                )
                 calibration=validation['physical_calibration']; pixel_size=calibration['pixel_size_microns_x'] if calibration['available'] else None
                 slide_pk = cur.lastrowid
                 db.execute("INSERT INTO image_versions (slide_id,version,checksum_sha256,source_path,source_device,pixel_size_microns,metadata_json,stored_filename) VALUES (?,1,?,?,?,?,?,?)",(slide_pk,validation['checksum_sha256'],job['source_path'],job['source_device'],pixel_size,json.dumps(validation),stored_name))
                 if validation.get("file_type") == "dicom-wsi":
                     dicom = validation["dicom"]
                     study = db.execute("SELECT id FROM dicom_studies WHERE study_instance_uid=?", (dicom["study_instance_uid"],)).fetchone()
+                    case_meta = db.execute(
+                        "SELECT id, patient_id, org_num FROM cases WHERE id=?",
+                        (job["matched_case_id"],),
+                    ).fetchone() if job.get("matched_case_id") else None
+                    study_cols = {row["COLUMN_NAME"] for row in db.execute(
+                        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dicom_studies'"
+                    ).fetchall()}
                     if study is None:
-                        study_cur = db.execute("INSERT INTO dicom_studies (study_instance_uid) VALUES (?)", (dicom["study_instance_uid"],))
+                        if {"patient_id", "case_id", "org_num"}.issubset(study_cols) and case_meta:
+                            case_keys = set(case_meta.keys()) if hasattr(case_meta, "keys") else set()
+                            study_cur = db.execute(
+                                "INSERT INTO dicom_studies (study_instance_uid, patient_id, case_id, org_num, modality) VALUES (?,?,?,?,?)",
+                                (
+                                    dicom["study_instance_uid"],
+                                    case_meta["patient_id"] if "patient_id" in case_keys else None,
+                                    case_meta["id"],
+                                    case_meta["org_num"] if "org_num" in case_keys else None,
+                                    dicom.get("modality") or validation.get("modality"),
+                                ),
+                            )
+                        else:
+                            study_cur = db.execute("INSERT INTO dicom_studies (study_instance_uid) VALUES (?)", (dicom["study_instance_uid"],))
                         study_id = study_cur.lastrowid
                     else:
                         study_id = study["id"]
+                        if case_meta and "case_id" in study_cols:
+                            case_keys = set(case_meta.keys()) if hasattr(case_meta, "keys") else set()
+                            db.execute(
+                                "UPDATE dicom_studies SET case_id=COALESCE(case_id,?), patient_id=COALESCE(patient_id,?), org_num=COALESCE(org_num,?) WHERE id=?",
+                                (
+                                    case_meta["id"],
+                                    case_meta["patient_id"] if "patient_id" in case_keys else None,
+                                    case_meta["org_num"] if "org_num" in case_keys else None,
+                                    study_id,
+                                ),
+                            )
                     series_cur = db.execute("INSERT INTO dicom_series (study_id,series_instance_uid,slide_id,sop_class_uid) VALUES (?,?,?,?)", (study_id, dicom["series_instance_uid"], slide_pk, validation["sop_class_uid"]))
                     series_folder = stored_name.rsplit("/", 1)[0]
                     for instance in validation["instances"]:
@@ -1310,8 +1368,16 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
         AISubscriptionService(connect).require_entitlement(user, HOVERNET)
         with connect() as db:
             model=db.execute('SELECT id,approval_status FROM ai_models WHERE id=?',(item.model_id,)).fetchone()
-            slide=db.execute('SELECT s.id,c.reviewer FROM slides s JOIN cases c ON c.id=s.case_id WHERE s.id=?',(item.slide_id,)).fetchone()
+            slide=db.execute('SELECT s.id,s.case_id,s.org_num,c.reviewer,c.org_num AS case_org_num FROM slides s JOIN cases c ON c.id=s.case_id WHERE s.id=?',(item.slide_id,)).fetchone()
             if not model or not slide: raise HTTPException(400,'Invalid model or slide')
+            from app.core.org_scope import assert_org_access, row_org_num
+            record_org = row_org_num(slide)
+            if record_org is None:
+                try:
+                    record_org = int(slide['case_org_num']) if slide['case_org_num'] is not None else None
+                except Exception:
+                    record_org = None
+            assert_org_access(record_org, user, 'slide')
             if user['role'] == 'Pathologist' and (slide['reviewer'] or '').strip().casefold() not in {user['username'].casefold(), user['display_name'].casefold()}:
                 raise HTTPException(403, 'Pathologists may access only cases assigned to them')
             if user['role'] == 'Pathologist' and model['approval_status'] != 'Validated': raise HTTPException(409,'Pathologists may run only validated models')
@@ -1320,8 +1386,44 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
             if image_version_id is None:
                 version=db.execute('SELECT TOP 1 id FROM image_versions WHERE slide_id=? ORDER BY version DESC',(item.slide_id,)).fetchone()
                 image_version_id=version['id'] if version else None
-            cid=uuid4().hex; cur=db.execute("INSERT INTO ai_jobs (correlation_id,model_id,slide_id,image_version_id,status,parameters_json,requested_by) VALUES (?,?,?,?,?,?,?)",
-              (cid,item.model_id,item.slide_id,image_version_id,'Queued',json.dumps(item.parameters),user['username'])); db.commit()
+            cid=uuid4().hex
+            job_cols = {row['COLUMN_NAME'] for row in db.execute(
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='ai_jobs'"
+            ).fetchall()}
+            slide_meta = db.execute(
+                "SELECT s.org_num, s.asset_id FROM slides s WHERE s.id=?",
+                (item.slide_id,),
+            ).fetchone() if 'org_num' in job_cols or 'asset_id' in job_cols else None
+            if 'org_num' in job_cols or 'asset_id' in job_cols:
+                org_num = None
+                asset_id = None
+                if slide_meta:
+                    org_num = slide_meta['org_num'] if 'org_num' in slide_meta.keys() else None
+                    asset_id = slide_meta['asset_id'] if 'asset_id' in slide_meta.keys() else None
+                if org_num is None:
+                    org_num = user.get('org_num')
+                cols = ['correlation_id','model_id','slide_id','image_version_id','status','parameters_json','requested_by']
+                vals = [cid,item.model_id,item.slide_id,image_version_id,'Queued',json.dumps(item.parameters),user['username']]
+                if 'org_num' in job_cols:
+                    cols.append('org_num'); vals.append(org_num)
+                if 'asset_id' in job_cols and asset_id is not None:
+                    cols.append('asset_id'); vals.append(asset_id)
+                cur=db.execute(
+                    f"INSERT INTO ai_jobs ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    tuple(vals),
+                )
+            else:
+                cur=db.execute("INSERT INTO ai_jobs (correlation_id,model_id,slide_id,image_version_id,status,parameters_json,requested_by) VALUES (?,?,?,?,?,?,?)",
+                  (cid,item.model_id,item.slide_id,image_version_id,'Queued',json.dumps(item.parameters),user['username']))
+            attempt_exists = db.execute(
+                "SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='ai_job_attempts'"
+            ).fetchone()
+            if attempt_exists:
+                db.execute(
+                    "INSERT INTO ai_job_attempts (ai_job_id, attempt_number, status) VALUES (?, 1, 'Queued')",
+                    (cur.lastrowid,),
+                )
+            db.commit()
             return {'id':cur.lastrowid,'correlation_id':cid,'status':'Queued'}
 
     @router.patch('/ai/jobs/{job_id}')
@@ -1353,7 +1455,17 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
     def review_ai_result(result_id:int,item:AiReview,user=Depends(require_roles(['System Administrator','Pathologist']))):
         if item.review_status not in {'Accepted','Rejected','Corrected'}: raise HTTPException(400,'Invalid review status')
         with connect() as db:
-            db.execute('UPDATE ai_results SET review_status=?,reviewed_by=?,review_note=?,reviewed_at=SYSUTCDATETIME() WHERE id=?',(item.review_status,user['username'],item.review_note,result_id)); db.commit()
+            existing = db.execute('SELECT review_status FROM ai_results WHERE id=?', (result_id,)).fetchone()
+            if not existing:
+                raise HTTPException(404, 'AI result not found')
+            previous = existing['review_status']
+            db.execute('UPDATE ai_results SET review_status=?,reviewed_by=?,review_note=?,reviewed_at=SYSUTCDATETIME() WHERE id=?',(item.review_status,user['username'],item.review_note,result_id))
+            if db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='ai_result_reviews'").fetchone():
+                db.execute(
+                    'INSERT INTO ai_result_reviews (ai_result_id, previous_status, new_status, reviewed_by, review_note) VALUES (?,?,?,?,?)',
+                    (result_id, previous, item.review_status, user['username'], item.review_note),
+                )
+            db.commit()
         return {'id':result_id,**item.model_dump(),'reviewed_by':user['username']}
 
     @router.get('/hl7/channels')
@@ -1829,12 +1941,34 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
     @router.get('/retention/preview')
     def retention_preview(days:int=3650,_=Depends(require_roles(administrators))):
         if days < 1: raise HTTPException(400,'days must be positive')
+        from app.services.platform.clinical_protection import retention_preview as _retention_preview
+        return _retention_preview(connect, days)
+
+    @router.get('/integrity/validate')
+    def integrity_validate(user=Depends(require_roles(administrators))):
+        from app.services.platform.clinical_protection import run_integrity_checks
+        return run_integrity_checks(connect, run_by=user.get('username'))
+
+    @router.get('/migrations/status')
+    def migrations_status(_=Depends(require_roles(administrators))):
+        from app.services.platform.clinical_protection import migration_status
+        return migration_status(connect)
+
+    @router.post('/cases/{case_id}/archive')
+    def archive_case_endpoint(case_id: int, reason: str = Query(..., min_length=3, max_length=1000), user=Depends(require_roles(administrators))):
+        from app.services.platform.clinical_protection import archive_case
+        from app.core.org_scope import assert_case_org_access, user_org_num
         with connect() as db:
-            counts={
-              'audit_events':db.execute('SELECT COUNT(*) AS n FROM audit_log WHERE created_at < DATEADD(day, ?, SYSUTCDATETIME())',(-days,)).fetchone()['n'],
-              'integration_events':db.execute('SELECT COUNT(*) AS n FROM integration_events WHERE created_at < DATEADD(day, ?, SYSUTCDATETIME())',(-days,)).fetchone()['n'],
-            }
-        return {'retention_days':days,'preview_only':True,'eligible':counts}
+            assert_case_org_access(db, case_id, user)
+        try:
+            result = archive_case(connect, case_id, user['username'], reason, org_num=user_org_num(user))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        return result
 
     @router.get('/audit')
     def audit_events(

@@ -413,8 +413,54 @@ def _findings_from_qc_row(row: dict) -> list[dict]:
     return adapt_grandqc_findings(row, result, geojson, qc_context)
 
 
+def _ensure_evidence_source(db, slide_id: int, source_kind: str, source_analysis_id: int, finding: dict) -> int | None:
+    """Upsert typed evidence source row when ai_evidence_sources exists."""
+    table = db.execute(
+        """
+        SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES
+        WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'ai_evidence_sources'
+        """
+    ).fetchone()
+    if not table:
+        return None
+    existing = db.execute(
+        """
+        SELECT id FROM dbo.ai_evidence_sources
+        WHERE source_kind = ? AND source_analysis_id = ?
+        """,
+        (source_kind, source_analysis_id),
+    ).fetchone()
+    if existing:
+        return int(existing["id"])
+    db.execute(
+        """
+        INSERT INTO dbo.ai_evidence_sources (
+            source_kind, source_analysis_id, model_name, model_version, slide_id
+        ) VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            source_kind,
+            source_analysis_id,
+            finding.get("model_name") or "unknown",
+            finding.get("model_version") or "unknown",
+            slide_id,
+        ),
+    )
+    row = db.execute("SELECT CAST(SCOPE_IDENTITY() AS INT) AS id").fetchone()
+    return int(row["id"]) if row else None
+
+
 def _insert_findings(db, slide_id: int, case_id: int, source_kind: str, source_analysis_id: int, findings: list[dict]) -> int:
     inserted = 0
+    evidence_source_id = None
+    has_source_col = db.execute(
+        """
+        SELECT 1 AS ok FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='ai_evidence_findings' AND COLUMN_NAME='evidence_source_id'
+        """
+    ).fetchone()
+    if findings:
+        evidence_source_id = _ensure_evidence_source(db, slide_id, source_kind, source_analysis_id, findings[0])
     for finding in findings:
         key = finding["source_finding_key"]
         try:
@@ -427,38 +473,73 @@ def _insert_findings(db, slide_id: int, case_id: int, source_kind: str, source_a
             ).fetchone()
             if exists:
                 continue
-            db.execute(
-                """
-                INSERT INTO dbo.ai_evidence_findings (
-                    slide_id, case_id, source_kind, source_analysis_id, source_finding_key,
-                    feature_code, model_name, model_version, finding_type, label,
-                    geometry_json, coordinate_system, score, score_calibration_status,
-                    qc_context_json, provenance_json, review_status
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, 'level_0_pixels', ?, ?,
-                    ?, ?, 'Unreviewed'
+            if has_source_col and evidence_source_id is not None:
+                db.execute(
+                    """
+                    INSERT INTO dbo.ai_evidence_findings (
+                        slide_id, case_id, source_kind, source_analysis_id, source_finding_key,
+                        feature_code, model_name, model_version, finding_type, label,
+                        geometry_json, coordinate_system, score, score_calibration_status,
+                        qc_context_json, provenance_json, review_status, evidence_source_id
+                    ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, 'level_0_pixels', ?, ?,
+                        ?, ?, 'Unreviewed', ?
+                    )
+                    """,
+                    (
+                        slide_id,
+                        case_id,
+                        source_kind,
+                        source_analysis_id,
+                        key,
+                        finding["feature_code"],
+                        finding["model_name"],
+                        finding["model_version"],
+                        finding["finding_type"],
+                        finding.get("label"),
+                        _dumps(finding["geometry"]),
+                        finding.get("score"),
+                        CALIBRATION_UNCALIBRATED,
+                        _dumps(finding.get("qc_context")),
+                        _dumps(finding.get("provenance")),
+                        evidence_source_id,
+                    ),
                 )
-                """,
-                (
-                    slide_id,
-                    case_id,
-                    source_kind,
-                    source_analysis_id,
-                    key,
-                    finding["feature_code"],
-                    finding["model_name"],
-                    finding["model_version"],
-                    finding["finding_type"],
-                    finding.get("label"),
-                    _dumps(finding["geometry"]),
-                    finding.get("score"),
-                    CALIBRATION_UNCALIBRATED,
-                    _dumps(finding.get("qc_context")),
-                    _dumps(finding.get("provenance")),
-                ),
-            )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO dbo.ai_evidence_findings (
+                        slide_id, case_id, source_kind, source_analysis_id, source_finding_key,
+                        feature_code, model_name, model_version, finding_type, label,
+                        geometry_json, coordinate_system, score, score_calibration_status,
+                        qc_context_json, provenance_json, review_status
+                    ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, 'level_0_pixels', ?, ?,
+                        ?, ?, 'Unreviewed'
+                    )
+                    """,
+                    (
+                        slide_id,
+                        case_id,
+                        source_kind,
+                        source_analysis_id,
+                        key,
+                        finding["feature_code"],
+                        finding["model_name"],
+                        finding["model_version"],
+                        finding["finding_type"],
+                        finding.get("label"),
+                        _dumps(finding["geometry"]),
+                        finding.get("score"),
+                        CALIBRATION_UNCALIBRATED,
+                        _dumps(finding.get("qc_context")),
+                        _dumps(finding.get("provenance")),
+                    ),
+                )
             inserted += 1
         except Exception:
             logger.exception(
