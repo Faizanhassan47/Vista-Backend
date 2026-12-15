@@ -6,7 +6,7 @@ import asyncio
 import logging
 
 from app.core.config import JOB_QUEUE_BATCH_SIZE, JOB_QUEUE_ENABLED, JOB_QUEUE_POLL_SECONDS
-from app.services.job_queue import claim_next, process_one, register_builtin_handlers, worker_id
+from app.services.platform.job_queue import claim_next, process_one, register_builtin_handlers, worker_id
 
 logger = logging.getLogger("pathology.job_queue")
 

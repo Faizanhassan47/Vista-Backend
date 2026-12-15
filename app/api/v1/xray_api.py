@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.xray_engine import MODEL_NAME, WEIGHTS, XrayError, predict_path, python_executable, weights_file
+from app.services.radiology.xray_engine import MODEL_NAME, WEIGHTS, XrayError, predict_path, python_executable, weights_file
 
 logger = logging.getLogger("pathology.xray")
 

@@ -6,7 +6,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from app.services.ai_licensing_service import AILicensingService
+from app.services.ai.ai_licensing_service import AILicensingService
 
 
 class LaboratoryCreate(BaseModel):

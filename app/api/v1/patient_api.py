@@ -13,8 +13,8 @@ from uuid import uuid4
 import pyodbc
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, Response
 from fastapi.responses import FileResponse
-from app.services.export import export
-from app.services.object_storage import delete_case_file, relocate_case_file
+from app.services.patient.export import export
+from app.services.platform.object_storage import delete_case_file, relocate_case_file
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -744,7 +744,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
                 (item.case_id,),
             ).fetchone()
             if case_meta:
-                from app.services.patient_test_link import ensure_patient_test_for_case
+                from app.services.patient.patient_test_link import ensure_patient_test_for_case
 
                 ensure_patient_test_for_case(
                     db,

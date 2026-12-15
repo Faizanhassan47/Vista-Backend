@@ -13,19 +13,19 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.ai_subscription_service import AISubscriptionService
-from app.services.grandqc_engine import (
+from app.services.ai.ai_subscription_service import AISubscriptionService
+from app.services.ai.grandqc_engine import (
     GRANDQC_OUTPUT_ROOT,
     GrandQCCancelled,
     grandqc_manager,
 )
-from app.services.grandqc_repository import (
+from app.services.ai.grandqc_repository import (
     FEATURE_CODE,
     get_grandqc_analysis,
     list_grandqc_analyses,
     save_grandqc_analysis,
 )
-from app.services.ai_evidence_service import safe_project_qc_analysis
+from app.services.ai.ai_evidence_service import safe_project_qc_analysis
 
 logger = logging.getLogger("pathology.grandqc_api")
 

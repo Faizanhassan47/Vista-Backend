@@ -42,9 +42,9 @@ init_db()
 @asynccontextmanager
 async def lifespan(_app):
     from app.api.v1.platform_api import watched_folder_loop
-    from app.services.ai_engine import hovernet_manager
-    from app.services.kongnet_engine import kongnet_manager
-    from app.services.job_queue import init_job_queue_schema
+    from app.services.ai.ai_engine import hovernet_manager
+    from app.services.ai.kongnet_engine import kongnet_manager
+    from app.services.platform.job_queue import init_job_queue_schema
     from app.workers.job_queue_worker import job_queue_loop
 
     stop_event = asyncio.Event()
@@ -53,7 +53,7 @@ async def lifespan(_app):
     except Exception:
         logging.getLogger("pathology.api").exception("background_jobs schema init failed")
     try:
-        from app.services.totalsegmentator_jobs import recover_stale_jobs
+        from app.services.radiology.totalsegmentator_jobs import recover_stale_jobs
         recovered = recover_stale_jobs()
         if recovered:
             logging.getLogger("pathology.api").warning(

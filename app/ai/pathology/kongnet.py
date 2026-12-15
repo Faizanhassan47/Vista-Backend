@@ -273,12 +273,28 @@ class KongNetWorkerManager:
             self._cancel_event.clear()
             self._progress_callback = progress_callback
 
+            def _emit_progress(payload: dict):
+                cb = self._progress_callback
+                if not cb:
+                    return
+                try:
+                    cb(payload)
+                except Exception:
+                    pass
+
             if not KONGNET_PYTHON.exists() or not KONGNET_WORKER.exists() or not KONGNET_WORKDIR.exists():
                 logger.warning(
                     "KongNet environment (%s) not found. Running simulated mitotic inference for research demo.",
                     KONGNET_PYTHON,
                 )
                 return _simulated_kongnet_result(request_payload)
+
+            _emit_progress({
+                "processed_patches": 0,
+                "percent": 0,
+                "stage": "Starting KongNet worker…",
+                "heartbeat": True,
+            })
 
             if not self.is_running():
                 logger.info("KongNet worker not running; launching now...")
@@ -298,9 +314,18 @@ class KongNetWorkerManager:
                 self.stop_worker()
                 raise RuntimeError(f"Communication with KongNet worker failed: {write_err}")
 
+            _emit_progress({
+                "processed_patches": 0,
+                "percent": 0,
+                "stage": "Waiting for first tile (CPU may take several minutes)…",
+                "heartbeat": True,
+            })
+
             start_t = time.time()
-            inactivity_limit = 180
+            # First tile on CPU can take several minutes; keep the worker alive longer.
+            inactivity_limit = int(os.getenv("KONGNET_INACTIVITY_LIMIT_SECONDS", "600"))
             self._last_activity_time = time.time()
+            last_heartbeat = 0.0
 
             while True:
                 if (cancel_event and cancel_event.is_set()) or self._cancel_event.is_set():
@@ -318,6 +343,15 @@ class KongNetWorkerManager:
                     logger.error("KongNet worker inactive for %ds without progress. Killing worker.", inactivity_limit)
                     self.stop_worker()
                     raise TimeoutError(f"KongNet worker stopped responding for {inactivity_limit}s.")
+
+                # Keep UI elapsed/stage fresh even before the first PROGRESS line arrives.
+                if now - last_heartbeat >= 2.0:
+                    last_heartbeat = now
+                    _emit_progress({
+                        "heartbeat": True,
+                        "elapsed_seconds": now - start_t,
+                        "stage": "Waiting for first tile (CPU may take several minutes)…",
+                    })
 
                 try:
                     result_line = self._stdout_queue.get(timeout=0.25)
@@ -413,7 +447,8 @@ def calculate_kongnet_tiles(
     xs = _axis_starts(width, crop_w, stride_x)
     ys = _axis_starts(height, crop_h, stride_y)
     total_tiles = max(1, len(xs) * len(ys))
-    seconds_per_tile = float(os.getenv("KONGNET_SECONDS_PER_TILE", "0.85"))
+    # Default assumes CPU inference; override with KONGNET_SECONDS_PER_TILE when using GPU.
+    seconds_per_tile = float(os.getenv("KONGNET_SECONDS_PER_TILE", "8"))
     est_seconds = round(total_tiles * seconds_per_tile, 1)
 
     return {

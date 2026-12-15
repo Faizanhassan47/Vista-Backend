@@ -9,9 +9,9 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.neuromri_engine import NeuromriUnavailable, predict_image, status as model_status
-from app.services.neuromri_gradcam import explain_image
-from app.services.neuromri_preprocessing import NeuromriInputError, apply_mri_verification, dicom_mr_slice, image_from_upload, nifti_mr_slice
+from app.services.radiology.neuromri_engine import NeuromriUnavailable, predict_image, status as model_status
+from app.services.radiology.neuromri_gradcam import explain_image
+from app.services.radiology.neuromri_preprocessing import NeuromriInputError, apply_mri_verification, dicom_mr_slice, image_from_upload, nifti_mr_slice
 
 logger = logging.getLogger("pathology.neuromri")
 
@@ -149,7 +149,7 @@ def create_neuromri_router(
             raise HTTPException(503, "Modality verification is not available")
         import json
         from contextlib import closing
-        from app.services.radiology_frames import nifti_calibration
+        from app.services.radiology.radiology_frames import nifti_calibration
         verified_at = datetime.now(timezone.utc).isoformat()
         try:
             with closing(connect_func()) as db:

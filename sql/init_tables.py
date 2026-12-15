@@ -552,7 +552,7 @@ def init_db(connect_fn):
         """)
         db.commit()
         try:
-            from services.ai_engine import init_ai_schema
+            from app.services.ai.ai_engine import init_ai_schema
             init_ai_schema(connect_fn)
         except Exception:
             pass

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.core.security import AI_READ_ROLES, AI_RUN_ROLES
-from app.services.ai_evidence_service import (
+from app.services.ai.ai_evidence_service import (
     get_evidence_finding,
     list_evidence_findings,
     list_review_history,

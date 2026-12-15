@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.services.job_queue import enqueue, list_jobs
+from app.services.platform.job_queue import enqueue, list_jobs
 
 
 class EnqueueBody(BaseModel):

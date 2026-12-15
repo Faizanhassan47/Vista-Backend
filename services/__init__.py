@@ -1,1 +1,1 @@
-"""Compatibility shim for src.services."""
+"""Compatibility shims mirroring app.services domain packages."""

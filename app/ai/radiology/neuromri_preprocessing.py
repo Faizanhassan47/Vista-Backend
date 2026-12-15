@@ -90,8 +90,8 @@ def mri_array_to_image(values):
 def dicom_mr_slice(path, frame_index=0):
     import pydicom
 
-    from app.services.image_validation import ImageValidationError
-    from app.services.radiology_frames import dicom_intensity_pixels
+    from app.services.imaging.image_validation import ImageValidationError
+    from app.services.radiology.radiology_frames import dicom_intensity_pixels
 
     dataset = pydicom.dcmread(str(path), force=False)
     modality = str(getattr(dataset, "Modality", "") or "").upper()
@@ -152,7 +152,7 @@ def apply_mri_verification(metadata, username, verified_at):
 
 
 def nifti_mr_slice(path, plane, index, metadata):
-    from app.services.radiology_frames import _nifti_display_values, nifti_calibration
+    from app.services.radiology.radiology_frames import _nifti_display_values, nifti_calibration
 
     calibration = nifti_calibration(metadata)
     modality = str(calibration.get("modality") or "").upper()
@@ -166,7 +166,7 @@ def nifti_mr_slice(path, plane, index, metadata):
     plane = str(plane or "axial").lower()
     if plane not in {"axial", "coronal", "sagittal"}:
         raise NeuromriInputError("Plane must be axial, coronal, or sagittal", "invalid_slice")
-    from app.services.radiology_frames import nifti_plane_counts
+    from app.services.radiology.radiology_frames import nifti_plane_counts
     counts = nifti_plane_counts(path)
     count = int(counts.get(plane) or 0)
     index = int(index)
