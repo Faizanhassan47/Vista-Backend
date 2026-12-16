@@ -18,6 +18,7 @@ from app.services.platform.object_storage import delete_case_file, relocate_case
 from pydantic import BaseModel, Field, field_validator
 
 
+from app.core.org_scope import assert_row_org_access, table_columns
 from app.core.security import (
     ADMIN_ROLES,
     CLINICAL_WRITE_ROLES,
@@ -320,7 +321,6 @@ def _patient_or_404(db, patient_id: int, user=None):
     if not row:
         raise HTTPException(404, "Patient not found")
     if user is not None:
-        from app.core.org_scope import assert_row_org_access
         assert_row_org_access(row, user, "patient")
     return row
 
@@ -481,9 +481,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
                         org_num = int(item.organization_id)
                     except (TypeError, ValueError):
                         pass
-                patient_cols = {row["COLUMN_NAME"] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='patients'"
-                ).fetchall()}
+                patient_cols = table_columns(db, 'patients')
                 if "org_num" in patient_cols:
                     cur = db.execute("""INSERT INTO patients (external_id,display_label,patient_identifier,cnic,medical_record_number,first_name,middle_name,last_name,date_of_birth,sex,gender_identity,blood_group,phone,address,status,demographics_json,created_by,updated_by,organization_id,org_num,facility_name,department,care_team,consent_status,legal_hold,retention_until)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (item.external_id, display, identifier, item.cnic, item.medical_record_number, item.first_name, item.middle_name, item.last_name, item.date_of_birth, item.sex, item.gender_identity, item.blood_group, item.phone, item.address, item.status, json.dumps(item.additional_details), user["username"], user["username"], item.organization_id, org_num, item.facility_name, item.department, care_team_str, item.consent_status, 1 if item.legal_hold else 0, item.retention_until))
@@ -748,9 +746,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     def link_case(patient_id: int, item: CaseLink, user=Depends(require_roles(WRITE_ROLES))):
         with connect() as db:
             _patient_or_404(db, patient_id, user)
-            case_columns = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-            ).fetchall()}
+            case_columns = table_columns(db, 'cases')
             case_select = "SELECT id, patient_id FROM cases WHERE id=?" if "patient_id" in case_columns else "SELECT id FROM cases WHERE id=?"
             case_row = db.execute(case_select, (item.case_id,)).fetchone()
             if not case_row:
@@ -819,9 +815,7 @@ def create_patient_router(connect, require_roles, audit, uploads_dir: Path):
     def patient_cases(patient_id: int, search: str="", status: str|None=None, date_from: date|None=None, date_to: date|None=None, page:int=Query(1,ge=1), page_size:int=Query(25,ge=1,le=100), user=Depends(require_roles(READ_ROLES))):
         with connect() as db:
             _patient_or_404(db,patient_id,user)
-            case_columns = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-            ).fetchall()}
+            case_columns = table_columns(db, 'cases')
             use_direct = "patient_id" in case_columns
             if use_direct:
                 clauses = ["(c.patient_id=? OR EXISTS (SELECT 1 FROM accessions ax WHERE ax.case_id=c.id AND ax.patient_id=?))"]

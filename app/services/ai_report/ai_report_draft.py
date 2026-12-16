@@ -285,7 +285,7 @@ def build_ai_model_report_draft(connect_func, case_id: int) -> dict:
     with closing(connect_func()) as db:
         case_row = db.execute(
             """
-            SELECT c.id, c.case_id, c.description, c.specimen_type, c.status, c.reviewer, c.created_at,
+            SELECT c.id, c.case_id, c.description, c.status, c.reviewer, c.created_at,
                    a.accession_number, a.created_at AS accession_created_at,
                    p.patient_identifier, p.medical_record_number, p.display_label AS patient_name,
                    p.date_of_birth, p.sex, p.id AS patient_id
@@ -316,6 +316,11 @@ def build_ai_model_report_draft(connect_func, case_id: int) -> dict:
                 (case_id,),
             ).fetchall()
         ]
+        # cases has no specimen_type column — use linked specimen when present
+        if specimens and not (case_row.get("specimen_type") or "").strip():
+            case_row["specimen_type"] = (specimens[0].get("specimen_type") or "").strip()
+        if not (case_row.get("specimen_type") or "").strip():
+            case_row["specimen_type"] = (case_row.get("description") or "").strip()
         slides = [
             dict(row)
             for row in db.execute(

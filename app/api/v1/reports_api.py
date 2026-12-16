@@ -123,9 +123,8 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 (case_pk,)
             ).fetchone()
 
-            report_cols = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
-            ).fetchall()}
+            from app.core.org_scope import table_columns
+            report_cols = table_columns(db, "reports")
             org_num = current_user.get("org_num")
             case_org = db.execute("SELECT org_num FROM cases WHERE id=?", (case_pk,)).fetchone() if "org_num" in report_cols else None
             if case_org and "org_num" in (case_org.keys() if hasattr(case_org, "keys") else []):
@@ -230,9 +229,8 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 return serialize_report(report)
 
             now = datetime.now(timezone.utc).replace(tzinfo=None)
-            report_cols = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
-            ).fetchall()}
+            from app.core.org_scope import table_columns
+            report_cols = table_columns(db, "reports")
             if "workflow_status" in report_cols:
                 db.execute(
                     "UPDATE reports SET status = 'Finalized', workflow_status = 'Finalized', finalized_at = ?, approved_by = COALESCE(approved_by, ?), approved_at = COALESCE(approved_at, ?) WHERE id = ? AND status = 'Draft'",
@@ -279,9 +277,8 @@ def create_reports_router(connect, require_roles, get_current_user, get_case_fn,
                 (prior["case_id"],),
             ).fetchone()
             next_version = (latest["version"] + 1) if latest else 1
-            report_cols = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='reports'"
-            ).fetchall()}
+            from app.core.org_scope import table_columns
+            report_cols = table_columns(db, "reports")
             cols = ["case_id", "version", "status", "specimen_clinical", "gross_description",
                     "microscopic_findings", "diagnosis", "comments", "reviewer_name"]
             vals = [prior["case_id"], next_version, "Draft", prior["specimen_clinical"], prior["gross_description"],
