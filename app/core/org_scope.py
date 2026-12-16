@@ -102,6 +102,23 @@ def column_exists(db, table: str, column: str) -> bool:
     return bool(row)
 
 
+def table_columns(db, table: str) -> set[str]:
+    """Return lowercase column names for a dbo table (cursor-key safe)."""
+    rows = db.execute(
+        """SELECT COLUMN_NAME AS name FROM INFORMATION_SCHEMA.COLUMNS
+           WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = ?""",
+        (table,),
+    ).fetchall()
+    names: set[str] = set()
+    for row in rows:
+        value = row_value(row, "name")
+        if value is None:
+            value = row_value(row, "COLUMN_NAME") or row_value(row, "column_name")
+        if value is not None:
+            names.add(str(value))
+    return names
+
+
 def resolve_case_org(db, case_id: int) -> int | None:
     if not column_exists(db, "cases", "org_num"):
         return None

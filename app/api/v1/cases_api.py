@@ -29,6 +29,7 @@ from app.core.config import (
     WSI_MAX_BYTES,
 )
 
+from app.core.org_scope import table_columns
 from app.core.security import (
     ADMIN_ROLES,
     CLINICAL_READ_ROLES,
@@ -489,9 +490,7 @@ def create_cases_router(
                 if duplicate:
                     case_ref = duplicate["case_code"] if duplicate.get("case_code") else "another active case"
                     raise HTTPException(409, f"Duplicate image content already exists in Case '{case_ref}'")
-                case_cols = {row["COLUMN_NAME"] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-                ).fetchall()}
+                case_cols = table_columns(db, 'cases')
                 org_num = None
                 if "org_num" in case_cols:
                     case_meta = db.execute("SELECT org_num FROM cases WHERE id=?", (case_pk,)).fetchone()
@@ -512,9 +511,7 @@ def create_cases_router(
                         ),
                     )
                     asset_id = asset_cur.lastrowid
-                slide_cols = {row["COLUMN_NAME"] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
-                ).fetchall()}
+                slide_cols = table_columns(db, 'slides')
                 cols = [
                     "case_id", "label", "stain", "specimen_description", "filename", "file_type",
                     "format", "file_size", "width", "height", "level_count", "upload_state",
@@ -1118,9 +1115,7 @@ def create_cases_router(
             """, (validation["checksum_sha256"],)).fetchone()
             if duplicate:
                 raise HTTPException(409, f"Duplicate image content already exists in Case '{duplicate.get('case_code') or 'another active case'}'")
-            case_cols = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-            ).fetchall()}
+            case_cols = table_columns(db, 'cases')
             org_num = None
             patient_id = None
             if "org_num" in case_cols or "patient_id" in case_cols:
@@ -1141,9 +1136,7 @@ def create_cases_router(
                      filename, validation["file_size"], validation.get("checksum_sha256")),
                 )
                 asset_id = asset_cur.lastrowid
-            slide_cols = {row["COLUMN_NAME"] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
-            ).fetchall()}
+            slide_cols = table_columns(db, 'slides')
             cols = ["case_id", "label", "stain", "specimen_description", "filename", "file_type",
                     "format", "file_size", "width", "height", "level_count", "upload_state",
                     "qc_status", "qc_actor", "qc_timestamp"]
@@ -1165,9 +1158,7 @@ def create_cases_router(
             dicom = validation.get("dicom") or {}
             study_uid = dicom.get("study_instance_uid")
             if study_uid and db.execute("SELECT 1 AS ok FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='dicom_studies'").fetchone():
-                study_cols = {row["COLUMN_NAME"] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dicom_studies'"
-                ).fetchall()}
+                study_cols = table_columns(db, 'dicom_studies')
                 study = db.execute("SELECT id FROM dicom_studies WHERE study_instance_uid=?", (study_uid,)).fetchone()
                 if study is None:
                     if {"patient_id", "case_id", "org_num"}.issubset(study_cols):

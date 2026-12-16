@@ -1056,9 +1056,8 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                     db.execute("UPDATE ingestion_jobs SET status='Quarantined', error_detail=?, completed_at=SYSUTCDATETIME() WHERE id=?", (conflict, job_id))
                     db.commit()
                     raise ValueError(conflict)
-                case_cols = {row['COLUMN_NAME'] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='cases'"
-                ).fetchall()}
+                from app.core.org_scope import table_columns
+                case_cols = table_columns(db, 'cases')
                 org_num = None
                 if 'org_num' in case_cols:
                     case_meta = db.execute('SELECT org_num FROM cases WHERE id=?', (job['matched_case_id'],)).fetchone()
@@ -1071,9 +1070,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                         (org_num, job['matched_case_id'], validation.get('file_type') or 'pathology', validation.get('format') or 'unknown', stored_name, validation['file_size'], validation.get('checksum_sha256')),
                     )
                     asset_id = asset_cur.lastrowid
-                slide_cols = {row['COLUMN_NAME'] for row in db.execute(
-                    "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='slides'"
-                ).fetchall()}
+                slide_cols = table_columns(db, 'slides')
                 slide_insert_cols = ['case_id','label','stain','specimen_description','filename','file_type','format','file_size','width','height','level_count','upload_state']
                 slide_insert_vals = [job['matched_case_id'], source.stem[:120] or 'Imported slide', '', '', stored_name, validation['file_type'], validation['format'], validation['file_size'], validation['width'], validation['height'], validation['level_count'], 'ready']
                 if 'org_num' in slide_cols:
@@ -1094,9 +1091,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                         "SELECT id, patient_id, org_num FROM cases WHERE id=?",
                         (job["matched_case_id"],),
                     ).fetchone() if job.get("matched_case_id") else None
-                    study_cols = {row["COLUMN_NAME"] for row in db.execute(
-                        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='dicom_studies'"
-                    ).fetchall()}
+                    study_cols = table_columns(db, 'dicom_studies')
                     if study is None:
                         if {"patient_id", "case_id", "org_num"}.issubset(study_cols) and case_meta:
                             case_keys = set(case_meta.keys()) if hasattr(case_meta, "keys") else set()
@@ -1370,7 +1365,7 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
             model=db.execute('SELECT id,approval_status FROM ai_models WHERE id=?',(item.model_id,)).fetchone()
             slide=db.execute('SELECT s.id,s.case_id,s.org_num,c.reviewer,c.org_num AS case_org_num FROM slides s JOIN cases c ON c.id=s.case_id WHERE s.id=?',(item.slide_id,)).fetchone()
             if not model or not slide: raise HTTPException(400,'Invalid model or slide')
-            from app.core.org_scope import assert_org_access, row_org_num
+            from app.core.org_scope import table_columns, assert_org_access, row_org_num
             record_org = row_org_num(slide)
             if record_org is None:
                 try:
@@ -1387,9 +1382,8 @@ def create_platform_router(connect, require_roles, get_current_user, uploads_dir
                 version=db.execute('SELECT TOP 1 id FROM image_versions WHERE slide_id=? ORDER BY version DESC',(item.slide_id,)).fetchone()
                 image_version_id=version['id'] if version else None
             cid=uuid4().hex
-            job_cols = {row['COLUMN_NAME'] for row in db.execute(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME='ai_jobs'"
-            ).fetchall()}
+            from app.core.org_scope import table_columns
+            job_cols = table_columns(db, 'ai_jobs')
             slide_meta = db.execute(
                 "SELECT s.org_num, s.asset_id FROM slides s WHERE s.id=?",
                 (item.slide_id,),
